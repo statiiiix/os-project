@@ -1,0 +1,4 @@
+bcrypt>=4.0.0
+numpy>=1.24.0
+# Optional (auto-used by SecurityAnomalyDetector if installed; pure-NumPy IsolationForest fallback is built in):
+# scikit-learn>=1.3.0
