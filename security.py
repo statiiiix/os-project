@@ -296,6 +296,7 @@ def sys_flag_suspicious_session(
     reason: str,
     username: str | None = None,
     lock_user: bool = True,
+    revoke_session: bool | None = None,
     risk_score: float = 1.0,
 ) -> bool:
     """Mitigation callback for Ahmed's AI anomaly module."""
@@ -304,6 +305,7 @@ def sys_flag_suspicious_session(
         reason,
         username=username,
         lock_user=lock_user,
+        revoke_session=revoke_session,
         risk_score=risk_score,
     )
 
