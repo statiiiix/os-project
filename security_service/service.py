@@ -91,6 +91,7 @@ class SecurityService:
         start_monitor: bool = True,
         enable_ai_monitor: bool = False,
         ai_auto_lock: bool = True,
+        ai_auto_revoke: bool | None = None,
     ) -> None:
         self._lock = lock if lock is not None else threading.RLock()
         self._storage = SecurityStorage(db_path=db_path, lock=self._lock)
@@ -104,6 +105,7 @@ class SecurityService:
         self.monitor_interval_sec = float(monitor_interval_sec)
         self.bcrypt_rounds = int(bcrypt_rounds)
         self.enforce_password_strength = bool(enforce_password_strength)
+        self._ai_auto_revoke = ai_auto_lock if ai_auto_revoke is None else bool(ai_auto_revoke)
 
         self._stop_event = threading.Event()
         self._monitor_thread: threading.Thread | None = None
@@ -115,7 +117,7 @@ class SecurityService:
             self._start_background_monitor()
 
         if enable_ai_monitor:
-            self.start_ai_monitor(auto_lock=ai_auto_lock)
+            self.start_ai_monitor(auto_lock=ai_auto_lock, auto_revoke=self._ai_auto_revoke)
 
     # ------------------------------------------------------------------
     # Lifecycle & Context Manager
@@ -197,14 +199,23 @@ class SecurityService:
 
         return {"expired_sessions": expired_sessions, "unlocked_users": unlocked_users}
 
-    def start_ai_monitor(self, *, auto_lock: bool = True, **kwargs: Any) -> Any:
+    def start_ai_monitor(
+        self,
+        *,
+        auto_lock: bool = True,
+        auto_revoke: bool | None = None,
+        **kwargs: Any,
+    ) -> Any:
         """Start the optional multithreaded AI Anomaly Detection monitor."""
         from .ai_monitor import AISecurityMonitor
 
+        effective_revoke = auto_lock if auto_revoke is None else auto_revoke
         with self._lock:
             if self._ai_monitor is not None and self._ai_monitor.is_running:
                 return self._ai_monitor
-            self._ai_monitor = AISecurityMonitor(self, auto_lock=auto_lock, **kwargs)
+            self._ai_monitor = AISecurityMonitor(
+                self, auto_lock=auto_lock, auto_revoke=effective_revoke, **kwargs
+            )
             self._ai_monitor.start()
             return self._ai_monitor
 
@@ -681,7 +692,7 @@ class SecurityService:
                         allowed, reason = self._check_unregistered_path(sess, norm_res, norm_action)
                     # 5. Unregistered I/O device or named resource (e.g., "printer", "disk0")
                     else:
-                        if norm_action in {"mount", "unmount", "reset", "clear", "delete"}:
+                        if norm_action in {"mount", "unmount", "reset", "clear", "delete", "lock", "unlock"}:
                             allowed = False
                             reason = f"'{norm_action}' on device/resource '{norm_res}' requires admin role."
                         elif sess.role == "guest" and ACTION_TO_BIT[norm_action] != "r":
@@ -924,24 +935,29 @@ class SecurityService:
         *,
         username: str | None = None,
         lock_user: bool = True,
+        revoke_session: bool | None = None,
         risk_score: float = 1.0,
     ) -> bool:
         """Hook called by Ahmed's AI module (or built-in AI monitor) on anomaly detection.
 
-        Immediately revokes the suspicious session, optionally applies a temporary
-        account lock, and logs an AI_ANOMALY_ALERT event.
+        Optionally revokes the suspicious session(s), optionally applies a temporary
+        account lock, and always logs an AI_ANOMALY_ALERT event.
+        When `revoke_session` is omitted, it follows `lock_user`.
         """
+        should_revoke = lock_user if revoke_session is None else bool(revoke_session)
         with self._lock:
             target_user = username
             revoked = False
 
             if session_id and session_id in self._sessions:
-                sess = self._sessions.pop(session_id)
+                sess = self._sessions[session_id]
                 target_user = sess.username
-                revoked = True
+                if should_revoke:
+                    del self._sessions[session_id]
+                    revoked = True
 
             # Also revoke any other active sessions belonging to the flagged user
-            if target_user:
+            if should_revoke and target_user:
                 for sid, sess in list(self._sessions.items()):
                     if sess.username == target_user:
                         del self._sessions[sid]
@@ -950,8 +966,10 @@ class SecurityService:
             locked = False
             if lock_user and target_user:
                 user_rec = self._storage.get_user(target_user)
-                # Avoid permanently locking out the last remaining admin; use shorter alert-only or temp lock
-                if user_rec is not None:
+                # Avoid locking out the last remaining admin account
+                if user_rec is not None and not (
+                    user_rec["role"] == "admin" and self._storage.count_admins() <= 1
+                ):
                     self._storage.lock_user(target_user, duration_sec=self.lockout_duration_sec)
                     locked = True
 
