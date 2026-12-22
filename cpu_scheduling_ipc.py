@@ -62,7 +62,8 @@ class Process:
     def describeState(self):
         if self.state == WAITING:
             step = self.currentStep()
-            return {"io": f"Waiting for the {step[1][0]}", "sleep": "Sleeping", "recv": f"Waiting for a message in '{step[1][0]}'"}.get(step[0], f"Waiting ({step[0]})")
+            return {"io": f"Waiting for the {step[1][0]}", "sleep": "Sleeping", "recv": f"Waiting for a message in '{step[1][0]}'",
+                    "file": "Waiting for a file", "mem": "Waiting for memory", "lock": "Waiting for a lock"}.get(step[0], f"Waiting ({step[0]})")
         return {NEW: "Waiting to start", READY: "Waiting for a CPU", RUNNING: f"Running on CPU {self.lastCpu}"}.get(self.state, "Stopped" if self.killed else "Finished")
 
 def burstEstimate(process):
