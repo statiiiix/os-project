@@ -1,0 +1,142 @@
+"""All services loaded together, on the real security module."""
+import os
+import tempfile
+import time
+import unittest
+
+_TEMP = tempfile.TemporaryDirectory()
+os.environ["OS_SECURITY_DB"] = os.path.join(_TEMP.name, "security.db")
+
+import file_management  # noqa: E402
+import security  # noqa: E402
+import team_services  # noqa: E402
+from gui.core import Console  # noqa: E402
+
+PASSWORD = "Str0ng!Pass#77"
+
+
+class TeamIntegrationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        file_management.STORAGE_FOLDER = os.path.join(_TEMP.name, "storage")
+        cls.console = Console(security)
+        team_services.register(cls.console)
+        cls.login("admin", "Admin@123")
+        cls.console.invoke("adduser", {"username": "student", "password": PASSWORD})
+        cls.console.invoke("logout", {})
+
+    @classmethod
+    def login(cls, username, password):
+        cls.console.invoke("login", {"username": username, "password": password})
+
+    def tearDown(self):
+        if self.console.session_id is not None:
+            self.console.invoke("logout", {})
+
+    def run_line(self, line):
+        return self.console.line(line, lambda label: "")
+
+    def test_one_session_uses_every_service(self):
+        self.login("student", PASSWORD)
+        self.run_line("touch /home/student/a.txt")
+        self.run_line("write /home/student/a.txt 'hello team'")
+        self.assertEqual(self.run_line("cat /home/student/a.txt"), "hello team")
+        self.assertIn("Completed", self.run_line("io disk0 write 64"))
+        self.run_line('spawn "read a.txt; add 5; write a.txt" 2')
+        self.assertIn("RESULT: OK", self.run_line("run"))
+        self.assertEqual(self.run_line("cat /home/student/my-files/a.txt"), "10")
+
+    def test_sandbox_notices_files_changed_in_the_terminal(self):
+        self.login("admin", "Admin@123")
+        self.run_line('spawn "read a.txt; check a.txt"')
+        self.run_line("run 1")
+        self.run_line("write /home/admin/my-files/a.txt 99")
+        self.assertIn("RESULT: PROBLEM", self.run_line("run"))
+
+    def test_guests_can_use_the_sandbox_without_creating_files(self):
+        self.login("admin", "Admin@123")
+        self.console.invoke("adduser", {"username": "visitor", "password": PASSWORD, "role": "guest"})
+        self.console.invoke("logout", {})
+        self.login("visitor", PASSWORD)
+        self.run_line('spawn "read a.txt; add 5; write a.txt"')
+        self.assertIn("RESULT: OK", self.run_line("run"))
+
+    def test_security_protects_files(self):
+        self.login("student", PASSWORD)
+        with self.assertRaises(Exception):
+            self.run_line("touch /system/x.txt")
+
+    def test_copying_a_folder_does_not_lock_the_account(self):
+        self.login("student", PASSWORD)
+        self.run_line("mkdir /home/student/docs")
+        for i in range(8):
+            self.run_line(f"touch /home/student/docs/{i}.txt")
+        self.run_line("cp /home/student/docs /home/student/copy")
+        time.sleep(1)  # the AI monitor works in the background
+        self.assertIn("7.txt", self.run_line("ls /home/student/copy"))
+
+    def test_io_fault_is_admin_only(self):
+        self.login("student", PASSWORD)
+        with self.assertRaises(PermissionError):
+            self.run_line("iofault disk0 true")
+        import io_service
+        with self.assertRaises(PermissionError):
+            io_service.sys_io_fault(self.console.session_id, "disk0", True)
+
+    def test_io_fault_and_recovery(self):
+        self.login("admin", "Admin@123")
+        self.run_line("iofault net0 true")
+        with self.assertRaises(OSError):
+            self.run_line("io net0 read 8")
+        self.run_line("iofault net0 false")
+        self.assertIn("Completed", self.run_line("io net0 read 8"))
+
+    def test_every_command_has_a_readable_name(self):
+        from gui.catalog import TITLES
+        self.assertEqual(set(self.console.commands) - set(TITLES), set())
+
+    def test_every_setting_is_explained(self):
+        from gui.catalog import ABOUT
+        from gui.glossary import CHOICES, FIELDS
+        from security_service.permissions import ACTION_TO_BIT
+        import io_service
+        for name, command in self.console.commands.items():
+            self.assertIn(name, ABOUT)
+            for field in command.fields:
+                self.assertIn(field.name, FIELDS, f"{name} {field.name}")
+                if field.name in CHOICES and field.default is not field.empty:
+                    self.assertIn(field.default, CHOICES[field.name])
+        self.assertLessEqual(set(CHOICES["action"]), set(ACTION_TO_BIT))
+        self.assertEqual(CHOICES["device"], list(io_service._manager.devices))
+
+    def test_every_result_is_explained(self):
+        from gui.glossary import FIELDS
+        self.login("admin", "Admin@123")
+        self.console.invoke("io", {"device": "disk0", "operation": "read", "size_kb": "8"})
+        for name, values in {"whoami": {}, "seclogs": {}, "users": {}, "lsres": {}, "pwcheck": {"password": "abc"},
+                             "aieval": {}, "simattack": {}, "iodevs": {}, "iostat": {"request_id": "1"},
+                             "iolog": {}, "iometrics": {}}.items():
+            self.console.invoke(name, values)
+            result = self.console.result
+            for record in result if isinstance(result, list) else [result]:
+                self.assertEqual(set(record) - set(FIELDS), set(), name)
+
+    def test_help_explains_one_command(self):
+        self.login("admin", "Admin@123")
+        self.assertIn("0 means forever", self.run_line("help spawn"))
+
+    def test_help_and_results_are_readable(self):
+        self.login("admin", "Admin@123")
+        self.assertIn("Check permission", self.run_line("help"))
+        users = self.run_line("users")
+        self.assertIn("Username", users)
+        self.assertNotIn("{", users)
+
+    def test_io_needs_a_valid_session(self):
+        import io_service
+        with self.assertRaises(Exception):
+            io_service.sys_io_devices("forged")
+
+
+if __name__ == "__main__":
+    unittest.main()

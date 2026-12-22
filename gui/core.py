@@ -1,8 +1,12 @@
 """Command registry and the single session owned by a running console."""
 import inspect
-import json
 import shlex
 from dataclasses import dataclass
+
+from .catalog import about, grouped, title
+from .glossary import CHOICES, cell, field_help, field_label, table
+
+TABLE_WIDTH = 130      # wider tables are printed as one block per record
 
 
 SECURITY_CALLS = {
@@ -21,22 +25,48 @@ def convert(field, value):
     kind = field.annotation
     if kind is inspect.Parameter.empty and field.default is not inspect.Parameter.empty:
         kind = type(field.default)
-    if kind in (int, "int"):
-        return int(value)
-    if kind in (float, "float"):
-        return float(value)
+    for number, names, example in ((int, (int, "int"), "a whole number, such as 5"),
+                                   (float, (float, "float"), "a number, such as 0.5")):
+        if kind in names:
+            try:
+                return number(value)
+            except ValueError:
+                raise ValueError(f"{field_label(field.name)} must be {example}.") from None
     if kind in (bool, "bool"):
         if value.lower() not in ("true", "false"):
-            raise ValueError(f"{field.name} expects true or false.")
+            raise ValueError(f"{field_label(field.name)} must be true or false.")
         return value.lower() == "true"
     return value
 
 
+def pairs(record):
+    width = max((len(field_label(key)) for key in record), default=0)
+    lines = []
+    for key, value in record.items():
+        first, *more = cell(key, value).split("\n")
+        lines.append(f"{field_label(key):<{width}}   {first}")
+        lines += [" " * (width + 3) + text for text in more]
+    return "\n".join(lines)
+
+
 def display(result):
+    """Turn what a service returns into readable text for the terminal."""
     if result is None:
         return "Done."
-    if isinstance(result, (list, dict, tuple)):
-        return json.dumps(result, indent=2, default=str, ensure_ascii=False)
+    if isinstance(result, dict):
+        return pairs(result) or "Nothing to show."
+    if isinstance(result, (list, tuple)):
+        if not result:
+            return "Nothing to show."
+        if not all(isinstance(item, dict) for item in result):
+            return "\n".join(cell("", item) for item in result)
+        keys, rows = table(result)
+        rows.insert(0, [field_label(key) for key in keys])
+        widths = [max(len(row[i]) for row in rows) for i in range(len(keys))]
+        if sum(widths) + 3 * len(widths) > TABLE_WIDTH:
+            return "\n\n".join(pairs(item) for item in result)
+        rows.insert(1, ["-" * width for width in widths])
+        return "\n".join("   ".join(f"{text:<{w}}" for text, w in zip(row, widths)).rstrip() for row in rows)
     return str(result)
 
 
@@ -51,6 +81,9 @@ class Command:
 class Console:
     def __init__(self, security):
         self.commands = {}
+        self.apps = {}
+        self.app_commands = {}
+        self.result = None      # what the last command returned, before formatting
         self.session_id = None
         self.username = None
         self.role = None
@@ -71,6 +104,40 @@ class Console:
                 raise ValueError(f"{name} needs a session_id parameter.")
             fields.remove(session)
         self.commands[name] = Command(function, fields, session, admin_only)
+
+    def register_app(self, name, icon, color, build, commands=()):
+        """Add a screen to the desktop. ``build(parent)`` returns its Tkinter widget.
+
+        In the menu, ``commands`` open this app instead of a form. The widget's
+        ``open_command(name)`` is called so that it can show the right page. It may
+        keep the open page in ``command`` and send <<PageChanged>> when that changes.
+        """
+        if name in self.apps:
+            raise ValueError(f"App already exists: {name}")
+        self.apps[name] = (icon, color, build)
+        self.app_commands.update(dict.fromkeys(commands, name))
+
+    def help(self):
+        lines = []
+        for group, names in ([("Start here", ["login"])] if self.session_id is None
+                             else grouped(self.available_commands())):
+            lines += [group.upper()] + [f"  {title(n):<24}{self.usage(n)}" for n in names] + [""]
+        return "\n".join(lines) + ("<needed>  [optional]  Passwords are asked for privately.\n"
+                                   "Type help and a command to have it explained, for example: help "
+                                   + ("login" if self.session_id is None else "ls"))
+
+    def explain(self, name):
+        if name not in self.available_commands():
+            raise ValueError(f"No command called {name}. Type help to list them.")
+        command = self.commands[name]
+        lines = [title(name).upper(), about(name, command.function), "", f"Type:  {self.usage(name)}"]
+        for field in command.fields:
+            lines += ["", f"  {field.name}", f"    {field_help(field.name) or field_label(field.name)}"]
+            if field.name in CHOICES:
+                lines.append(f"    Choose from: {', '.join(CHOICES[field.name])}")
+            if field.default is not field.empty:
+                lines.append(f"    If left out: {field.default}")
+        return "\n".join(lines)
 
     def available_commands(self):
         if self.session_id is None:
@@ -115,7 +182,7 @@ class Console:
                 raise ValueError(f"Enter {f.name}.")
         if cmd.session_field:
             args["session_id"] = self.session_id
-        result = cmd.function(**args)
+        result = self.result = cmd.function(**args)
         if name == "login":
             if result is None:
                 raise ValueError("Login returned no session.")
@@ -133,12 +200,19 @@ class Console:
         return display(result)
 
     def line(self, line, prompt):
+        return self.prepare(line, prompt)()
+
+    def prepare(self, line, prompt):
+        """Check a typed command and ask for its passwords. Returns the function that runs it.
+
+        The window uses this to ask on its own thread and run the service on another.
+        """
         words = shlex.split(line)
         if not words:
-            return ""
+            return lambda: ""
         name, *args = words
         if name == "help":
-            return "\n".join(self.usage(n) for n in self.available_commands()) + "\nPasswords are prompted privately."
+            return lambda: self.explain(args[0]) if args else self.help()
         self.check(name)
         fields = self.commands[name].fields
         public = [f for f in fields if not secret(f)]
@@ -148,4 +222,4 @@ class Console:
         for f in fields:
             if secret(f):
                 values[f.name] = prompt(f.name)
-        return self.invoke(name, values)
+        return lambda: self.invoke(name, values)

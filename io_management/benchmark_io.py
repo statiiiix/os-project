@@ -4,9 +4,9 @@ import threading
 import time
 from dataclasses import dataclass
 from typing import Dict, List, Optional
-from ai_scheduler import AIScheduler
-from io_manager import IOManager
-from io_models import DeviceType
+from .ai_scheduler import AIScheduler
+from .io_manager import IOManager
+from .io_models import DeviceType
 @dataclass(frozen=True)
 class WorkloadItem:
     pid: int
@@ -201,4 +201,3 @@ if __name__ == "__main__":
     print_comparison("Sequential Read Stream", fcfs_seq, ai_seq)
     print("\nLearned AI Weights (disk0):", ai_mixed["model_state"]["weights_by_device"].get("disk0"))  # type: ignore[index]
     print("Sample AI Device Table:", ai_mixed["devices"])
-add benchmark_io.py

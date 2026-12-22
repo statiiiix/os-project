@@ -2,8 +2,8 @@ from __future__ import annotations
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
-from ai_scheduler import AIScheduler
-from io_models import (
+from .ai_scheduler import AIScheduler
+from .io_models import (
     DeviceState,
     DeviceType,
     IORequest,
@@ -273,4 +273,3 @@ class IOManager:
         for dev in devs:
             if dev.worker_thread is not None and dev.worker_thread.is_alive():
                 dev.worker_thread.join(timeout=wait_timeout)
-add io_manager.py

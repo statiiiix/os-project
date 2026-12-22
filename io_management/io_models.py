@@ -139,4 +139,3 @@ class VirtualDevice:
             "failed_count": failed,
             "utilization_pct": round(self.utilization_pct(elapsed_sec), 1),
         }
-      Add io_models.py

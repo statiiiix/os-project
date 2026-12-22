@@ -14,6 +14,12 @@ The terminal pauses while its window is open. The window also has its own comman
 
 **Sign out** returns you to the login screen, where you can sign in with another account. Demo accounts created during this run are available until the process exits. The service menu and terminal `help` use the same role filter. Admins can create and delete users, change file permissions, and view security logs. Both roles can see their own identity, change their own password, and sign out.
 
+## Use the window without a mouse
+
+In the service menu, the up and down arrows move between services and **Enter** goes into the chosen one. **Tab** reaches every field and ⓘ icon, and an icon shows its explanation while it has the focus.
+
+Services run one at a time in the background, so the window keeps responding. To make a form ask before it runs, add its command to `CONFIRM` in `gui/catalog.py`.
+
 ## Connect Afifi's security module
 
 Place the team's importable `security.py` next to the `gui` directory and run `python -m gui gui` or `python -m gui cli`. Use `--security package.module` for another module path. The demo requires an explicit `--demo`.
@@ -36,3 +42,5 @@ def register(console):
 ```
 
 Run `python -m gui cli --services team_services`. The registered command appears in the terminal help and as a GUI button. Use this hook for scheduling, IPC, synchronization, memory, I/O, files, and AI as those APIs arrive. Register only user-facing operations. For functions that accept structured data or use a different session argument, supply a wrapper with named fields that parses the input and forwards the session. Fields support strings and annotated integers, floats, and booleans. Service modules are responsible for authorization.
+
+To give a command a readable name and description, add it to `gui/catalog.py`. To explain a setting or a result (the ⓘ icons), add it to `gui/glossary.py`. To add a whole screen to the desktop, call `console.register_app(name, icon, color, build)`, where `build(parent)` returns a Tkinter widget. `sync.py` is an example.

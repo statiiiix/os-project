@@ -32,7 +32,7 @@ from typing import Any
 _THIS_DIR = Path(__file__).resolve().parent
 for _candidate in (str(_THIS_DIR), str(_THIS_DIR.parent)):
     if _candidate not in sys.path:
-        sys.path.insert(0, _candidate)
+        sys.path.append(_candidate)
 
 from security_service import (  # noqa: E402
     AccountLockedError,

@@ -33,7 +33,16 @@ Other modules in the OS simulation can interact with `IOManager` through these m
 
 ## Running the Benchmark
 
-From the `io_management/` directory (or with the repo root on `PYTHONPATH`):
+From the repository root:
 
 ```bash
-python benchmark_io.py
+python3 -m io_management.benchmark_io
+```
+
+## Using it in the team console
+
+`io_service.py` (repository root) registers the I/O commands with the console:
+
+```bash
+python3 -m gui cli --services io_service
+```

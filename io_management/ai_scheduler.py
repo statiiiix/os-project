@@ -3,7 +3,7 @@ import threading
 import time
 from collections import defaultdict
 from typing import Dict, List, Optional, Tuple
-from io_models import IORequest, VirtualDevice
+from .io_models import IORequest, VirtualDevice
 class AIScheduler:
     """
     Adaptive I/O scheduler combining:
@@ -127,4 +127,3 @@ class AIScheduler:
                 "learning_rate": self.learning_rate,
                 "weights_by_device": {k: [round(v, 5) for v in vals] for k, vals in self._weights.items()},
             }
-add ai_scheduler.py
