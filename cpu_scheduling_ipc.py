@@ -15,7 +15,7 @@ class SchedulerError(Exception):
     pass
 
 NEW, READY, RUNNING, WAITING, TERMINATED = "New", "Ready", "Running", "Waiting", "Terminated"
-BUILT_IN_STEPS, DEVICES, EPSILON = ["cpu", "io", "sleep", "send", "recv", "spawn"], ["disk", "net", "printer", "keyboard"], 0.000001
+BUILT_IN_STEPS, DEVICES, EPSILON = ["cpu", "io", "sleep", "send", "recv", "spawn"], ["disk", "net", "printer", "console"], 0.000001
 stepHandlers = {}
 
 def parseProgram(programText):
@@ -595,7 +595,7 @@ def getAppProgram(appName):
         raise ValueError(f"there is no app called '{appName}'")
     return appCatalog[appName]["program"]
 
-for appName, description, program in [("Text editor", "Mostly waits for typing.", "cpu:1, io:keyboard:4, cpu:1, io:keyboard:4, cpu:1"),
+for appName, description, program in [("Text editor", "Mostly waits for typing.", "cpu:1, io:console:4, cpu:1, io:console:4, cpu:1"),
         ("Web browser", "Loads pages from the network.", "cpu:2, io:net:6, cpu:3, io:net:6, cpu:2"), ("Video export", "Long, heavy CPU work.", "cpu:80, io:disk:5, cpu:40"),
         ("Calculator", "A tiny job.", "cpu:2"), ("Alarm clock", "Sleeps without using the CPU, then rings.", "cpu:1, sleep:100, cpu:1"),
         ("Chat sender", "Sends a message to the 'chat' mailbox.", "cpu:1, send:chat:Hi from the chat app, cpu:1"),
