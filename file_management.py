@@ -1,1110 +1,817 @@
-"""File Management part of the operating system simulation project (Aya).
+"""File Management part of the team OS (Aya).
 
-How the other parts use it:
-    from file_management import FileManager, FileManagementError
-    files = FileManager("os_storage", security)
-    files.run(session_id, "create_file", "/notes.txt")
-
-How to see the demo in the terminal:
-    python3 file_management.py
-
-What is inside this file:
-    PART 1: Errors
-    PART 2: Locks              (stops two threads from changing the same file together)
-    PART 3: File operations    (create, read, write, rename, copy, move, delete)
-    PART 4: Worker threads     (the multithreading)
-    PART 5: FileManager        (the class that the other parts use)
-    PART 6: Temporary security (until the real security part is ready)
-    PART 7: Commands for Joe's GUI and terminal
-    PART 8: Demo
+Team OS: python3 -m gui gui --services security --services cpu_scheduling_ipc --services file_management
+Alone:   python3 file_management.py
+PART 1: File operations and limits.  PART 2: Files in use by apps.  PART 3: Buttons and panels.  PART 4: Demo.
 """
-
 import atexit
+import concurrent.futures
 import os
 import posixpath
-import queue
 import shutil
 import tempfile
 import threading
 import time
-import unicodedata
 import uuid
 
-
-# Settings
-# The simulated disk is kept next to this file, wherever the program is started from.
 STORAGE_FOLDER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "os_storage")
-# The main folders of the disk. They match the folders in Afifi's security.
-STANDARD_FOLDERS = ["home", "shared", "system", "tmp"]
-# Owner: read, write, execute. Everyone else: nothing.
-PRIVATE_PERMISSIONS = "rwx------"
-CHUNK_SIZE = 1024 * 1024
-MAX_TEXT_SIZE = 5 * 1024 * 1024
-FORBIDDEN_CHARACTERS = '<>:"/\\|?*'
+MB = 1024 * 1024
+MAX_FILE_SIZE = 5 * MB
+DISK_QUOTA = 20 * MB          # for each home folder, and for /shared, /tmp and /system
+MAX_ITEMS = 500               # files and folders, counted in the same way
+MAX_PATH_LENGTH = 200
+MAX_SHOWN = 20000             # characters that are sent to the window
+COMMAND_TIMEOUT = 60          # seconds
+APP_WAIT_TIMEOUT = 30         # an app gives up after waiting this long for a file
+APP_STEP_SECONDS = 0.3        # an app keeps its file this long, like on a real disk
+MAIN_FOLDERS = ["/", "/home", "/shared", "/system", "/tmp"]
 IGNORED_NAMES = [".DS_Store", "Thumbs.db"]
-
-# Windows needs this flag so that it does not change the bytes. Other systems do not have it.
-BINARY_FLAG = getattr(os, "O_BINARY", 0)
-
-# The possible states of a task
-WAITING = "Waiting"
-RUNNING = "Running"
-FINISHED = "Finished"
-FAILED = "Failed"
-
-
-# ======================================================================
-# PART 1: Errors
-# ======================================================================
+# What the security part is asked for each action
+PERMISSIONS = {"create_file": "create", "create_folder": "create", "append": "write", "info": "stat"}
+CHANGES = ["write", "append", "rename", "move", "delete"]
 
 
 class FileManagementError(Exception):
-    """A file operation could not be done. The message is safe to show to the user."""
+    """The message can be shown to the user."""
 
 
 class AccessDeniedError(FileManagementError):
-    """The security part did not allow the operation."""
+    """The security part said no."""
 
 
 # ======================================================================
-# PART 2: Locks
+# PART 1: File operations and limits
 #
-# Two paths conflict when they are the same, or when one is inside the other.
-# For example "/docs" conflicts with "/docs/notes.txt", but not with "/music".
-#
-# Deadlock prevention:
-# In the bank accounts lab, each thread held one lock while it waited for another.
-# Here a thread waits until ALL the paths it needs are free, then takes them
-# together. A waiting thread never holds anything, so a deadlock cannot happen.
+# "/home/aya/a.txt" is a path on the simulated disk, which is a normal folder.
+# One lock protects the disk, and each change holds it only for a moment. Readers need
+# no lock: a new text is written in a temporary file and swapped in, so a reader always
+# gets the complete old text or the complete new text.
+# Security is never called while the lock is held.
 # ======================================================================
-
-
-class PathLocks:
-    def __init__(self):
-        self.condition = threading.Condition()
-        self.locked_paths = []
-
-    def acquire(self, paths):
-        """Wait until every path is free, then lock all of them together."""
-        wanted_paths = []
-        for path in paths:
-            # Mac and Windows treat "Notes.txt" and "notes.txt" as the same file.
-            wanted_paths.append(path.casefold())
-
-        with self.condition:
-            while self._has_conflict(wanted_paths):
-                self.condition.wait()
-            for path in wanted_paths:
-                self.locked_paths.append(path)
-        return wanted_paths
-
-    def release(self, wanted_paths):
-        """Unlock the paths and wake up the threads that are waiting."""
-        with self.condition:
-            for path in wanted_paths:
-                self.locked_paths.remove(path)
-            self.condition.notify_all()
-
-    def _has_conflict(self, wanted_paths):
-        for wanted_path in wanted_paths:
-            for locked_path in self.locked_paths:
-                if is_same_or_inside(wanted_path, locked_path):
-                    return True
-                if is_same_or_inside(locked_path, wanted_path):
-                    return True
-        return False
-
-
-def is_same_or_inside(path, folder):
-    """Return True when path is the folder itself or something inside it."""
-    if path == folder:
-        return True
-    if folder == "/":
-        return True
-    return path.startswith(folder + "/")
-
-
-# ======================================================================
-# PART 3: File operations (the system calls)
-#
-# Paths look like "/docs/notes.txt". The "/" folder is the simulated disk, which
-# is really a normal folder on the computer. Users can never leave that folder.
-# ======================================================================
-
-
-class FileManagementService:
+class FileManager:
     def __init__(self, storage_folder, security):
-        """storage_folder: real folder that holds the simulated disk.
-        security: the security module (or object) with the sys_... functions.
-        """
         self.security = security
-        self.locks = PathLocks()
-
-        real_storage_folder = os.path.realpath(storage_folder)
-        self.disk_folder = os.path.join(real_storage_folder, "disk")
-        self.temp_folder = os.path.join(real_storage_folder, "temp")
-
-        os.makedirs(self.disk_folder, exist_ok=True)
-        # Half-finished copies from a program that was closed early are not needed.
+        self.service = self       # Ahmed's part uses files.service.security
+        self.disk_folder = os.path.join(os.path.realpath(storage_folder), "disk")
+        self.temp_folder = os.path.join(os.path.realpath(storage_folder), "temp")
         shutil.rmtree(self.temp_folder, ignore_errors=True)
-        os.makedirs(self.temp_folder, exist_ok=True)
+        os.makedirs(self.temp_folder)
+        for folder in MAIN_FOLDERS:
+            os.makedirs(self.real_path(folder), exist_ok=True)
+        self.disk_lock = threading.Lock()
+        self.app_files = None     # PART 2 sets this
+        self.workers = concurrent.futures.ThreadPoolExecutor(4, "File worker")
 
-    # ------------------------------------------------------------------
-    # System calls
-    # ------------------------------------------------------------------
+    def run(self, session_id, action, path, value=None):
+        """Do an action on a worker thread and return its result.
+        value: the text (write, append), the new name (rename) or the new path (copy, move)."""
+        job = self.workers.submit(self.do_action, session_id, action, path, value)
+        try:
+            return job.result(COMMAND_TIMEOUT)
+        except concurrent.futures.TimeoutError:
+            raise FileManagementError("This takes very long. It continues in the background.")
+
+    def do_action(self, session_id, action, path, value=None, is_app=False):
+        """Every action passes here: clean the path, check the permission, check files in use."""
+        if not hasattr(self, "sys_" + action):
+            raise FileManagementError("Unknown file action: " + str(action))
+        try:
+            path = self.clean_path(path)
+            self.check_permission(session_id, path, self.get_permission(action, path))
+            if action in ["rename", "move", "delete"] and (path in MAIN_FOLDERS or posixpath.dirname(path) == "/home"):
+                raise FileManagementError("Main folders and home folders cannot be renamed, moved or deleted.")
+            if self.app_files is not None and not is_app and action in CHANGES:
+                self.app_files.refuse_if_used(path)
+            if self.get_permission(action, path) == "create" and action in CHANGES:
+                self.sys_create_file(session_id, path)      # write also makes a new file
+            function = getattr(self, "sys_" + action)       # "read" calls sys_read
+            if value is None:
+                return function(session_id, path)
+            return function(session_id, path, value)
+        except OSError as error:
+            raise FileManagementError("The computer reported a problem: " + str(error.strerror))
+
+    def get_permission(self, action, path):
+        if action in ["write", "append"] and not os.path.exists(self.real_path(path)):
+            return "create"
+        return PERMISSIONS.get(action, action)
 
     def sys_create_file(self, session_id, path):
-        """Create an empty file and return its path."""
-        path = self._clean_path(path)
-        self._check_permission(session_id, path, "create")
-
-        locked_paths = self.locks.acquire([path])
-        try:
-            self._check_destination(path)
-            real_path = self._real_path(path)
-            # O_EXCL makes the call fail if the file already exists.
-            flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
-            file_descriptor = os.open(real_path, flags, 0o644)
-            os.close(file_descriptor)
-            self._register_or_undo(session_id, [path], real_path)
-        finally:
-            self.locks.release(locked_paths)
-        return path
+        return self.add_items(session_id, [[path, None, False]])
 
     def sys_create_folder(self, session_id, path):
-        """Create an empty folder and return its path."""
-        path = self._clean_path(path)
-        self._check_permission(session_id, path, "create")
+        return self.add_items(session_id, [[path, None, True]])
 
-        locked_paths = self.locks.acquire([path])
+    def sys_copy(self, session_id, path, new_path):
+        new_path = self.clean_path(new_path)
+        self.check_permission(session_id, new_path, "create")
+        self.check_exists(path)
+        if is_inside(new_path, path):
+            raise FileManagementError("An item cannot be copied into itself.")
+        new_items = []
+        for old in [path] + self.list_inside(path):
+            self.check_permission(session_id, old, "copy")
+            source = self.real_path(old)
+            new_items.append([new_path + old[len(path):], source, os.path.isdir(source)])
+        return self.add_items(session_id, new_items)
+
+    def add_items(self, session_id, new_items):
+        """Create or copy. Each item: [path, real source or None, is folder]. The first one is the top."""
+        top = new_items[0][0]
+        self.check_new_place(top)
+        # The owner is saved first, so a new file never exists without an owner.
+        for path, source, is_folder in new_items:
+            check_length(path)
+            if path.startswith("/home/"):
+                self.security.sys_register_resource(session_id, path, permissions="rwx------")
+            else:
+                self.security.sys_register_resource(session_id, path)
+        temp = self.new_temp_path()
         try:
-            self._check_destination(path)
-            real_path = self._real_path(path)
-            os.mkdir(real_path)
-            self._register_or_undo(session_id, [path], real_path)
-        finally:
-            self.locks.release(locked_paths)
-        return path
+            with self.disk_lock:
+                self.check_new_place(top)
+                total = 0
+                for path, source, is_folder in new_items:
+                    if source is not None and not is_folder:
+                        check_size(os.path.getsize(source))
+                        total = total + os.path.getsize(source)
+                self.check_space(top, total, len(new_items))
+                # Everything is built in the temp folder, and then appears in one step.
+                for path, source, is_folder in new_items:
+                    target = temp + path[len(top):]
+                    if is_folder:
+                        os.mkdir(target)
+                    elif source is None:
+                        open(target, "x").close()
+                    else:
+                        shutil.copyfile(source, target)
+                os.rename(temp, self.real_path(top))
+        except Exception:
+            remove_from_disk(temp)
+            if not os.path.exists(self.real_path(top)):
+                for path, source, is_folder in new_items:
+                    self.security.sys_remove_resource(path)
+            raise
+        return top
 
-    def sys_read_file(self, session_id, path):
-        """Return the text inside a file."""
-        path = self._clean_path(path)
-        self._check_permission(session_id, path, "read")
-
-        locked_paths = self.locks.acquire([path])
-        try:
-            self._check_is_file(path)
-            real_path = self._real_path(path)
-            if os.path.getsize(real_path) > MAX_TEXT_SIZE:
-                raise FileManagementError("This file is too large to open as text (limit is 5 MB).")
-            data = self._read_all_bytes(real_path)
-        finally:
-            self.locks.release(locked_paths)
-
+    def sys_read(self, session_id, path):
+        self.check_is_file(path)
+        with open(self.real_path(path), "rb") as file:
+            data = file.read(MAX_FILE_SIZE + 1)
+        check_size(len(data))
         try:
             return data.decode("utf-8")
         except UnicodeDecodeError:
             raise FileManagementError("This is not a text file, so it cannot be opened here.")
 
-    def sys_write_file(self, session_id, path, text):
-        """Replace all the text of a file. Return its path."""
-        return self._write_text(session_id, path, text, append=False)
+    def sys_write(self, session_id, path, text):
+        return self.save_text(path, text, False)
 
-    def sys_append_file(self, session_id, path, text):
-        """Add text to the end of a file. Return its path."""
-        return self._write_text(session_id, path, text, append=True)
+    def sys_append(self, session_id, path, text):
+        return self.save_text(path, text, True)
 
-    def _write_text(self, session_id, path, text, append):
-        path = self._clean_path(path)
-        self._check_permission(session_id, path, "write")
-        data = text.encode("utf-8")
-
-        locked_paths = self.locks.acquire([path])
-        try:
-            self._check_is_file(path)
-            real_path = self._real_path(path)
-            if append:
-                self._write_all_bytes(real_path, os.O_WRONLY | os.O_APPEND, data)
-            else:
-                self._replace_file_content(real_path, data)
-        finally:
-            self.locks.release(locked_paths)
+    def save_text(self, path, text, keep_old_text):
+        temp = self.new_temp_path()
+        with self.disk_lock:
+            self.check_is_file(path)
+            with open(self.real_path(path), "rb") as file:
+                old_data = file.read()
+            data = text.encode("utf-8", "replace")
+            if keep_old_text:
+                data = old_data + data
+            check_size(len(data))
+            self.check_space(path, len(data) - len(old_data), 0)
+            try:
+                with open(temp, "wb") as file:
+                    file.write(data)
+                os.replace(temp, self.real_path(path))
+            finally:
+                remove_from_disk(temp)
         return path
 
     def sys_rename(self, session_id, path, new_name):
-        """Give a file or folder a new name in the same folder. Return the new path."""
-        path = self._clean_path(path)
-        self._check_permission(session_id, path, "rename")
-
-        self._check_not_root(path)
-        self.check_name(new_name)
-        new_path = posixpath.join(posixpath.dirname(path), new_name)
-        if new_path == path:
-            raise FileManagementError("The new name is the same as the old name.")
-
-        self._change_path(path, new_path)
-        return new_path
+        if "/" in new_name or "\\" in new_name:
+            raise FileManagementError("A name cannot contain / or \\.")
+        return self.change_path(path, self.clean_path(posixpath.join(posixpath.dirname(path), new_name)))
 
     def sys_move(self, session_id, path, new_path):
-        """Move a file or folder. new_path is the full new path, including the name."""
-        path = self._clean_path(path)
-        self._check_permission(session_id, path, "move")
-        new_path = self._clean_path(new_path)
-        self._check_permission(session_id, new_path, "create")
+        new_path = self.clean_path(new_path)
+        self.check_permission(session_id, new_path, "create")
+        return self.change_path(path, new_path)
 
-        self._check_not_root(path)
-        if new_path == path:
-            raise FileManagementError("The item is already in this folder.")
-        if is_same_or_inside(new_path, path):
-            raise FileManagementError("A folder cannot be moved into itself.")
-
-        self._change_path(path, new_path)
-        return new_path
-
-    def sys_copy(self, session_id, path, new_path, report_progress=None):
-        """Copy a file or a whole folder. new_path is the full path of the copy.
-
-        report_progress is an optional function. It receives a number from 0 to 100.
-        """
-        path = self._clean_path(path)
-        self._check_permission(session_id, path, "copy")
-        new_path = self._clean_path(new_path)
-        self._check_permission(session_id, new_path, "create")
-
-        self._check_not_root(path)
-        if is_same_or_inside(new_path, path):
-            raise FileManagementError("An item cannot be copied onto itself or into itself.")
-
-        # The copy is built in the temp folder and only appears when it is complete.
-        temp_path = self._new_temp_path()
-        locked_paths = self.locks.acquire([path, new_path])
-        try:
-            self._check_exists(path)
-            self._check_destination(new_path)
-
-            inside_paths = self._list_inside(path)
-            for inside_path in inside_paths:
-                self._check_permission(session_id, inside_path, "copy")
-
-            self._copy_to_temp(path, inside_paths, temp_path, report_progress)
-            real_new_path = self._real_path(new_path)
-            os.rename(temp_path, real_new_path)
-
-            created_paths = [new_path]
-            for inside_path in inside_paths:
-                created_paths.append(new_path + inside_path[len(path):])
-            self._register_or_undo(session_id, created_paths, real_new_path)
-        finally:
-            self.locks.release(locked_paths)
-            self._remove_real_item(temp_path)
+    def change_path(self, path, new_path):
+        if is_inside(new_path, path):
+            raise FileManagementError("The item is already there, or it would go inside itself.")
+        with self.disk_lock:
+            self.check_exists(path)
+            self.check_new_place(new_path)
+            old_paths = [path] + self.list_inside(path)
+            for old in old_paths:
+                check_length(new_path + old[len(path):])
+            if get_area(path) != get_area(new_path):
+                self.check_space(new_path, self.get_size(old_paths), len(old_paths))
+            os.rename(self.real_path(path), self.real_path(new_path))
+        for old in old_paths:
+            self.security.sys_rename_resource(old, new_path + old[len(path):])
         return new_path
 
     def sys_delete(self, session_id, path):
-        """Delete a file, or a folder with everything inside it."""
-        path = self._clean_path(path)
-        self._check_permission(session_id, path, "delete")
-        self._check_not_root(path)
-
-        locked_paths = self.locks.acquire([path])
-        try:
-            self._check_exists(path)
-
-            # Check everything first, so that nothing is deleted if one item is not allowed.
-            inside_paths = self._list_inside(path)
-            for inside_path in inside_paths:
-                self._check_permission(session_id, inside_path, "delete")
-
-            # Moving the item away first makes it disappear in one step.
-            temp_path = self._new_temp_path()
-            os.rename(self._real_path(path), temp_path)
-
-            inside_paths.reverse()
-            for inside_path in inside_paths:
-                self.security.sys_remove_resource(inside_path)
-            self.security.sys_remove_resource(path)
-        finally:
-            self.locks.release(locked_paths)
-
-        self._remove_real_item(temp_path)
+        self.check_exists(path)
+        old_paths = [path] + self.list_inside(path)
+        for old in old_paths:
+            self.check_permission(session_id, old, "delete")
+        temp = self.new_temp_path()
+        with self.disk_lock:
+            self.check_exists(path)
+            if [path] + self.list_inside(path) != old_paths:
+                raise FileManagementError("This folder has just changed. Please try again.")
+            os.rename(self.real_path(path), temp)
+        remove_from_disk(temp)
+        for old in old_paths:
+            self.security.sys_remove_resource(old)
         return path
 
-    def sys_list_folder(self, session_id, path):
-        """Return a list of dictionaries, one for each item. Folders come first.
-
-        Seeing the names does not need a permission. Opening a file does.
-        """
-        path = self._clean_path(path)
-        real_path = self._real_path(path)
-        is_new_home_folder = posixpath.dirname(path) == "/home" and os.path.isdir(self._real_path("/home"))
-        if not os.path.isdir(real_path) and is_new_home_folder:
-            # A home folder that has not been used yet is simply empty.
-            return []
-        if not os.path.isdir(real_path):
+    def sys_list(self, session_id, path):
+        """Return a list of dictionaries. Folders come first."""
+        if posixpath.dirname(path) == "/home" and not os.path.exists(self.real_path(path)):
+            return []             # a home folder that was not used yet
+        if not os.path.isdir(self.real_path(path)):
             raise FileManagementError("The folder " + path + " does not exist.")
-
         folders = []
         files = []
-        with os.scandir(real_path) as entries:
-            for entry in entries:
-                if entry.name in IGNORED_NAMES or entry.is_symlink():
-                    continue
-                try:
-                    details = entry.stat()
-                except FileNotFoundError:
-                    # Another thread removed this item a moment ago.
-                    continue
-
-                item_path = posixpath.join(path, entry.name)
-                item = make_item(item_path, entry.is_dir(), details)
-                if item["is_folder"]:
-                    folders.append(item)
-                else:
-                    files.append(item)
-
-        folders.sort(key=get_sort_name)
-        files.sort(key=get_sort_name)
+        for name in sorted(os.listdir(self.real_path(path)), key=str.casefold):
+            real_item = os.path.join(self.real_path(path), name)
+            if name in IGNORED_NAMES or not os.path.exists(real_item):
+                continue
+            item = self.sys_info(session_id, posixpath.join(path, name))
+            if item["is_folder"]:
+                folders.append(item)
+            else:
+                files.append(item)
         return folders + files
 
-    def sys_get_info(self, session_id, path):
-        """Return one dictionary with the details of a file or folder.
+    def sys_info(self, session_id, path):
+        self.check_exists(path)
+        details = os.stat(self.real_path(path))
+        return {"name": posixpath.basename(path), "path": path, "size": self.get_size([path]),
+                "is_folder": os.path.isdir(self.real_path(path)), "modified": details.st_mtime}
 
-        It is also the way to check that something exists.
-        """
-        path = self._clean_path(path)
-        self._check_exists(path)
-        real_path = self._real_path(path)
-        return make_item(path, os.path.isdir(real_path), os.stat(real_path))
-
-    # ------------------------------------------------------------------
-    # Security
-    # ------------------------------------------------------------------
-
-    def _check_permission(self, session_id, path, action):
-        """Ask the security part.
-
-        Afifi's security raises an error when the answer is no, and returns a message
-        when the answer is yes. The answer False also means no.
-        """
+    def check_permission(self, session_id, path, action):
+        """Afifi's security raises an error for "no". The answer False also means no."""
+        refusal = "You are not allowed to " + action + " " + path + "."
         try:
             answer = self.security.sys_check_permission(session_id, path, action)
         except Exception as error:
-            raise AccessDeniedError(str(error))
+            if type(error).__name__ == "PermissionDeniedError":
+                raise AccessDeniedError(refusal)
+            raise AccessDeniedError(str(error))     # for example: the session has expired
         if answer is False:
-            raise AccessDeniedError("You do not have permission to " + action + " " + path + ".")
+            raise AccessDeniedError(refusal)
 
-    def _register_or_undo(self, session_id, paths, real_path):
-        """Tell security who owns the new items. If that fails, remove the new items."""
-        try:
-            for path in paths:
-                if path.startswith("/home/"):
-                    # Things in a home folder are private: only the owner can use them.
-                    self.security.sys_register_resource(session_id, path, permissions=PRIVATE_PERMISSIONS)
-                else:
-                    self.security.sys_register_resource(session_id, path)
-        except Exception as error:
-            self._remove_real_item(real_path)
-            raise AccessDeniedError(str(error))
+    def check_space(self, path, more_bytes, more_items):
+        used, count = self.get_usage(get_area(path))
+        if more_bytes > 0 and used + more_bytes > DISK_QUOTA:
+            raise FileManagementError(get_area(path) + " is full: " + size_text(used) + " of "
+                                      + size_text(DISK_QUOTA) + " used. Delete some files first.")
+        if more_items > 0 and count + more_items > MAX_ITEMS:
+            raise FileManagementError(get_area(path) + " has too many files. The limit is " + str(MAX_ITEMS) + ".")
 
-    # ------------------------------------------------------------------
-    # Checks
-    # ------------------------------------------------------------------
+    def get_usage(self, area):
+        paths = self.list_inside(area)
+        return self.get_size(paths), len(paths)
 
-    def _check_not_root(self, path):
-        if path == "/":
-            raise FileManagementError("This cannot be done to the main folder of the disk.")
+    def get_size(self, paths):
+        total = 0
+        for path in paths:
+            if os.path.isfile(self.real_path(path)):
+                total = total + os.path.getsize(self.real_path(path))
+        return total
 
-    def _check_exists(self, path):
-        if not os.path.exists(self._real_path(path)):
+    def check_exists(self, path):
+        if not os.path.exists(self.real_path(path)):
             raise FileManagementError(path + " does not exist. It may have been moved or deleted.")
 
-    def _check_is_file(self, path):
-        self._check_exists(path)
-        if not os.path.isfile(self._real_path(path)):
+    def check_is_file(self, path):
+        self.check_exists(path)
+        if os.path.isdir(self.real_path(path)):
             raise FileManagementError(path + " is a folder, not a file.")
 
-    def _check_destination(self, path):
-        """A new item needs a good name, an existing parent folder and a free place."""
-        self._check_not_root(path)
-        self.check_name(posixpath.basename(path))
+    def check_new_place(self, path):
         parent = posixpath.dirname(path)
-        self._make_home_folder_if_needed(parent)
-        if not os.path.isdir(self._real_path(parent)):
+        if posixpath.dirname(parent) == "/home":
+            # Afifi's security gives each user a home folder. It is made when it is first used.
+            os.makedirs(self.real_path(parent), exist_ok=True)
+        if not os.path.isdir(self.real_path(parent)):
             raise FileManagementError("The folder " + parent + " does not exist.")
-        if os.path.exists(self._real_path(path)):
+        if os.path.exists(self.real_path(path)):
             raise FileManagementError(path + " already exists.")
 
-    def _make_home_folder_if_needed(self, path):
-        """Afifi's security gives every new user a home folder, such as /home/aya.
-
-        It only exists in the security records, so it is made on the disk the first
-        time it is used. The permission was already checked before this is called.
-        """
-        if posixpath.dirname(path) != "/home":
-            return
-        if not os.path.isdir(self._real_path("/home")):
-            return
-        real_path = self._real_path(path)
-        if not os.path.isdir(real_path):
-            os.makedirs(real_path, exist_ok=True)
-
-    def create_standard_folders(self):
-        """Make the folders that Afifi's security already knows about.
-
-        This is like formatting a new disk, so it does not ask security.
-        """
-        for name in STANDARD_FOLDERS:
-            os.makedirs(self._real_path("/" + name), exist_ok=True)
-
-    def check_name(self, name):
-        if name.strip() == "":
-            raise FileManagementError("The name cannot be empty.")
-        if name != name.strip() or name.endswith("."):
-            raise FileManagementError("The name cannot start or end with a space, or end with a dot.")
-        if len(name.encode("utf-8")) > 255:
-            raise FileManagementError("The name is too long.")
-        if name in IGNORED_NAMES:
-            raise FileManagementError("This name is used by the computer. Please choose another one.")
-        for character in name:
-            if character in FORBIDDEN_CHARACTERS or ord(character) < 32:
-                raise FileManagementError("The name cannot contain any of these: " + FORBIDDEN_CHARACTERS)
-
-    # ------------------------------------------------------------------
-    # Paths
-    # ------------------------------------------------------------------
-
-    def _clean_path(self, path):
-        """Turn the path into one standard form, such as "/docs/notes.txt".
-
-        This must happen before the permission check. Otherwise "/docs/../secret"
-        or a different letter case could be used to trick the security part.
-        """
-        if "\0" in path:
-            raise FileManagementError("The path is not valid.")
-        path = path.replace("\\", "/")
-        normal_path = posixpath.normpath("/" + path.lstrip("/"))
-
-        clean_path = "/"
-        real_path = self.disk_folder
-        for name in normal_path.split("/"):
+    def clean_path(self, path):
+        """Find the real meaning of a path, so "/home/aya/../../etc" is checked as "/etc"."""
+        check_length(path)
+        clean = "/"
+        for name in posixpath.normpath("/" + path.replace("\\", "/")).split("/"):
             if name == "":
                 continue
-            name = self._find_real_name(real_path, name)
-            clean_path = posixpath.join(clean_path, name)
-            real_path = os.path.join(real_path, name)
-
-        # A shortcut (symbolic link) could point outside the disk, so it is refused.
-        if os.path.realpath(real_path) != real_path:
+            if name != name.strip() or not name.isprintable() or not set(name).isdisjoint('<>:"|?*'):
+                raise FileManagementError("This name cannot be used: " + ascii(name))
+            folder = self.real_path(clean)
+            if os.path.exists(os.path.join(folder, name)) and name not in os.listdir(folder):
+                # On a Mac, "AYA" also opens "aya". Security must see the real name.
+                for stored_name in os.listdir(folder):
+                    if stored_name.casefold() == name.casefold():
+                        name = stored_name
+            clean = posixpath.join(clean, name)
+        if os.path.realpath(self.real_path(clean)) != self.real_path(clean):
             raise FileManagementError("Shortcuts are not supported.")
-        return clean_path
+        return clean
 
-    def _find_real_name(self, real_folder, name):
-        """Return the name exactly as the disk stores it, with the same letter case."""
-        if not os.path.lexists(os.path.join(real_folder, name)):
-            return name
-        stored_names = os.listdir(real_folder)
-        if name in stored_names:
-            return name
-        for stored_name in stored_names:
-            if make_comparable(stored_name) == make_comparable(name):
-                return stored_name
-        return name
+    def real_path(self, path):
+        return os.path.normpath(os.path.join(self.disk_folder, path.strip("/")))
 
-    def _real_path(self, path):
-        """Change a path of the simulation into a path on the computer."""
-        if path == "/":
-            return self.disk_folder
-        parts = path.strip("/").split("/")
-        return os.path.join(self.disk_folder, *parts)
-
-    def _new_temp_path(self):
+    def new_temp_path(self):
         return os.path.join(self.temp_folder, uuid.uuid4().hex)
 
-    def _list_inside(self, path):
-        """Return the paths of everything inside a folder. Parents come before children."""
-        inside_paths = []
-        folders_to_visit = [path]
-        while len(folders_to_visit) > 0:
-            folder = folders_to_visit.pop()
-            real_folder = self._real_path(folder)
-            if not os.path.isdir(real_folder):
-                continue
-            for name in os.listdir(real_folder):
-                real_item = os.path.join(real_folder, name)
-                if name in IGNORED_NAMES or os.path.islink(real_item):
-                    continue
-                inside_path = posixpath.join(folder, name)
-                inside_paths.append(inside_path)
-                if os.path.isdir(real_item):
-                    folders_to_visit.append(inside_path)
-        return inside_paths
-
-    # ------------------------------------------------------------------
-    # Work on the real disk
-    # ------------------------------------------------------------------
-
-    def _change_path(self, path, new_path):
-        """Used by both rename and move."""
-        locked_paths = self.locks.acquire([path, new_path])
-        try:
-            self._check_exists(path)
-            real_path = self._real_path(path)
-            real_new_path = self._real_path(new_path)
-
-            # On a Mac, "notes.txt" to "Notes.txt" is the same file, and that is allowed.
-            only_case_changes = False
-            if os.path.exists(real_new_path):
-                only_case_changes = os.path.samefile(real_path, real_new_path)
-            if not only_case_changes:
-                self._check_destination(new_path)
-
-            inside_paths = self._list_inside(path)
-            os.rename(real_path, real_new_path)
-
-            # The path of every item inside a folder also changes.
-            inside_paths.reverse()
-            for inside_path in inside_paths:
-                new_inside_path = new_path + inside_path[len(path):]
-                self.security.sys_rename_resource(inside_path, new_inside_path)
-            self.security.sys_rename_resource(path, new_path)
-        finally:
-            self.locks.release(locked_paths)
-
-    def _read_all_bytes(self, real_path):
-        """Use the read() system call until it returns nothing, which means end of file."""
-        file_descriptor = os.open(real_path, os.O_RDONLY | BINARY_FLAG)
-        try:
-            content = bytearray()
-            chunk = os.read(file_descriptor, CHUNK_SIZE)
-            while len(chunk) > 0:
-                content.extend(chunk)
-                chunk = os.read(file_descriptor, CHUNK_SIZE)
-        finally:
-            os.close(file_descriptor)
-        return bytes(content)
-
-    def _write_all_bytes(self, real_path, flags, data):
-        file_descriptor = os.open(real_path, flags | BINARY_FLAG, 0o644)
-        try:
-            self._write_to_descriptor(file_descriptor, data)
-        finally:
-            os.close(file_descriptor)
-
-    def _write_to_descriptor(self, file_descriptor, data):
-        """write() may write only a part of the data, so repeat until all is written."""
-        remaining_data = memoryview(data)
-        while len(remaining_data) > 0:
-            bytes_written = os.write(file_descriptor, remaining_data)
-            remaining_data = remaining_data[bytes_written:]
-
-    def _replace_file_content(self, real_path, data):
-        """Write a new file, then swap it in. The old text is safe if writing fails."""
-        temp_path = self._new_temp_path()
-        try:
-            self._write_all_bytes(temp_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, data)
-            os.replace(temp_path, real_path)
-        finally:
-            self._remove_real_item(temp_path)
-
-    def _copy_to_temp(self, path, inside_paths, temp_path, report_progress):
-        all_paths = [path] + inside_paths
-        total_size = 0
-        for item_path in all_paths:
-            real_item = self._real_path(item_path)
-            if os.path.isfile(real_item):
-                total_size = total_size + os.path.getsize(real_item)
-
-        copied_size = 0
-        for item_path in all_paths:
-            real_item = self._real_path(item_path)
-            real_copy = temp_path + item_path[len(path):]
-            if os.path.isdir(real_item):
-                os.mkdir(real_copy)
-            else:
-                copied_size = self._copy_one_file(
-                    real_item, real_copy, copied_size, total_size, report_progress
-                )
-
-    def _copy_one_file(self, real_item, real_copy, copied_size, total_size, report_progress):
-        """Copy in chunks, so a very large file never fills the memory."""
-        source = os.open(real_item, os.O_RDONLY | BINARY_FLAG)
-        try:
-            flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | BINARY_FLAG
-            target = os.open(real_copy, flags, 0o644)
-            try:
-                chunk = os.read(source, CHUNK_SIZE)
-                while len(chunk) > 0:
-                    self._write_to_descriptor(target, chunk)
-                    copied_size = copied_size + len(chunk)
-                    if report_progress is not None and total_size > 0:
-                        report_progress(min(100, copied_size * 100 // total_size))
-                    chunk = os.read(source, CHUNK_SIZE)
-            finally:
-                os.close(target)
-        finally:
-            os.close(source)
-        return copied_size
-
-    def _remove_real_item(self, real_path):
-        if os.path.isdir(real_path):
-            shutil.rmtree(real_path, ignore_errors=True)
-        elif os.path.exists(real_path):
-            os.remove(real_path)
+    def list_inside(self, path):
+        """Return the paths of everything inside a folder. Folders come before their contents."""
+        paths = []
+        for folder, folder_names, file_names in os.walk(self.real_path(path)):
+            for name in sorted(folder_names + file_names):
+                if name not in IGNORED_NAMES:
+                    paths.append(os.path.join(folder, name)[len(self.disk_folder):].replace("\\", "/"))
+        return paths
 
 
-def make_item(path, is_folder, details):
-    """Describe one file or folder. "modified" is in seconds, like time.time()."""
-    item = {}
-    item["name"] = posixpath.basename(path)
-    item["path"] = path
-    item["is_folder"] = is_folder
-    item["size"] = details.st_size
-    if is_folder:
-        item["size"] = 0
-    item["modified"] = details.st_mtime
-    return item
+def is_inside(path, folder):
+    """True for the folder itself too. Upper and lower case are the same on a Mac."""
+    return (path + "/").casefold().startswith((folder.rstrip("/") + "/").casefold())
 
 
-def get_sort_name(item):
-    return item["name"].casefold()
+def get_area(path):
+    """The part of the disk that has its own limit: /home/aya, /shared, /tmp or /system."""
+    parts = path.split("/")
+    if parts[1] == "home":
+        return "/".join(parts[:3])
+    return "/" + parts[1]
 
 
-def make_comparable(name):
-    """Make names equal when they differ only in letter case or accent encoding."""
-    return unicodedata.normalize("NFC", name).casefold()
+def check_length(path):
+    if len(path) > MAX_PATH_LENGTH:
+        raise FileManagementError("This path is too long. The limit is " + str(MAX_PATH_LENGTH) + " characters.")
+
+
+def check_size(size):
+    if size > MAX_FILE_SIZE:
+        raise FileManagementError("This file is too large. The limit is " + size_text(MAX_FILE_SIZE) + ".")
+
+
+def size_text(size):
+    if size < 0.1 * MB:
+        return str(size) + " bytes"
+    return "{:.1f} MB".format(size / MB)
+
+
+def remove_from_disk(real_path):
+    if os.path.isdir(real_path):
+        shutil.rmtree(real_path, ignore_errors=True)
+    elif os.path.exists(real_path):
+        os.remove(real_path)
 
 
 # ======================================================================
-# PART 4: Worker threads
+# PART 2: Files in use by apps (the readers-writers problem)
 #
-# 1. submit() puts a task in a queue and returns immediately.
-# 2. A free worker thread takes the task and runs it.
-# 3. The worker saves the result in the task and marks it as done.
+# Many apps may read a file together, but a writer needs it alone. Apps that must wait
+# stand in one line, first come, first served, so nobody waits forever (no starvation).
+# An app holds nothing while it waits, so apps cannot deadlock here.
+#
+# The scheduler gives each "file" step to handle_step(). One thread runs the steps of all
+# apps, so it must be fast: a worker thread does the disk work, and the answer is "wait".
+# The scheduler is never called while the lock is held.
 # ======================================================================
+class FileUse:
+    """One app that uses a file, or waits for it."""
 
-
-class FileTask:
-    """One file operation, with its current status and its result."""
-
-    def __init__(self, task_id, action, session_id, path, function, arguments, shows_progress):
-        self.task_id = task_id
+    def __init__(self, process, action, path, text):
+        self.process_id = process.processId
+        self.session_id = process.sessionId
+        self.owner = process.ownerId
+        self.app_name = process.processName + " #" + str(process.processId)
         self.action = action
-        self.session_id = session_id
         self.path = path
-        self.function = function
-        self.arguments = arguments
-        self.shows_progress = shows_progress
+        self.text = text
+        self.is_started = False
+        self.timer = None
 
-        self.status = WAITING
-        self.progress = 0
-        self.worker_name = ""
-        self.seconds = 0
-        self.result = None
-        self.error = None
-        self.error_message = ""
-        self.done_event = threading.Event()
+    def is_blocked_by(self, other):
+        if self.action == "read" and other.action == "read":
+            return False
+        return is_inside(self.path, other.path) or is_inside(other.path, self.path)
 
-    def is_done(self):
-        """True when the task is finished or failed. This never waits."""
-        return self.done_event.is_set()
-
-    def wait_for_result(self):
-        """Wait until the task is done. Return its result, or raise its error."""
-        self.done_event.wait()
-        if self.error is not None:
-            raise self.error
-        return self.result
-
-    def set_progress(self, percent):
-        self.progress = percent
+    def describe(self):
+        doing = {"read": "reading ", "write": "writing ", "append": "writing ", "delete": "deleting "}
+        return self.app_name + " is " + doing[self.action] + posixpath.basename(self.path)
 
 
-class FileTaskManager:
-    def __init__(self, worker_count):
-        self.waiting_tasks = queue.Queue()
-        self.listeners = []
-        self.next_task_id = 1
-        self.is_stopped = False
-        self.submit_lock = threading.Lock()
-        self.workers = []
+class AppFiles:
+    def __init__(self, files, kernel):
+        self.files = files
+        self.kernel = kernel
+        self.lock = threading.Lock()
+        self.active = {}          # process id: the use that has its file now
+        self.line = []            # the uses that wait, in order
 
-        for number in range(1, worker_count + 1):
-            worker = threading.Thread(
-                target=self._work, name="File worker " + str(number), daemon=True
-            )
-            self.workers.append(worker)
-            worker.start()
+    def handle_step(self, process, words):
+        """Example: file:write:/home/aya/log.txt:hello arrives as ["write", "/home/aya/log.txt", "hello"]"""
+        with self.lock:
+            use = self.active.get(process.processId)
+            if use is not None and use.is_started:
+                return "wait"
+            if use is not None:
+                use.is_started = True       # it waited, and now it is its turn
+        if use is None:
+            use = self.read_step(process, words)
+            blocker = self.get_file(use)
+            if blocker is not None:
+                self.log(use, use.app_name + " is waiting: " + blocker + ".")
+                return "wait"
+        self.files.workers.submit(self.do_work, use)
+        return "wait"
 
-    def submit(self, action, session_id, path, function, arguments, shows_progress=False):
-        """Add a task. arguments is the list of values to give to the function."""
-        with self.submit_lock:
-            if self.is_stopped:
-                raise FileManagementError("The file manager is closed.")
-            task = FileTask(self.next_task_id, action, session_id, path,
-                            function, arguments, shows_progress)
-            self.next_task_id = self.next_task_id + 1
-            self.waiting_tasks.put(task)
-        return task
+    def read_step(self, process, words):
+        if len(words) < 2 or words[0] not in ["read", "write", "append", "delete"]:
+            raise FileManagementError("A file step is read, write, append or delete, and then a file name.")
+        path = words[1]
+        if path.startswith("~/"):
+            path = "/home/" + process.ownerId + path[1:]      # "~" is the user's home folder
+        use = FileUse(process, words[0], self.files.clean_path(path), ":".join(words[2:]))
+        self.files.check_permission(use.session_id, use.path, self.files.get_permission(use.action, use.path))
+        return use
 
-    def add_listener(self, function):
-        self.listeners.append(function)
+    def get_file(self, use):
+        """Return None if the app has the file now. Otherwise put it in line and return who is in the way."""
+        with self.lock:
+            for other in list(self.active.values()) + self.line:
+                if use.is_blocked_by(other):
+                    if use.action == "delete":
+                        raise FileManagementError("The file cannot be deleted now: " + other.describe() + ".")
+                    self.line.append(use)
+                    use.timer = start_timer(APP_WAIT_TIMEOUT, self.give_up, use)
+                    return other.describe()
+            use.is_started = True
+            self.active[use.process_id] = use
+        return None
 
-    def stop(self, seconds_to_wait=5):
-        """Finish the tasks that were already submitted, then end the workers."""
-        with self.submit_lock:
-            if self.is_stopped:
-                return
-            self.is_stopped = True
-            for worker in self.workers:
-                # None tells one worker to stop.
-                self.waiting_tasks.put(None)
-
-        end_time = time.monotonic() + seconds_to_wait
-        for worker in self.workers:
-            time_left = end_time - time.monotonic()
-            worker.join(max(0, time_left))
-
-    def _work(self):
-        """Every worker thread runs this loop."""
-        while True:
-            task = self.waiting_tasks.get()
-            if task is None:
-                return
-            self._run_task(task)
-            self._tell_listeners(task)
-            task.done_event.set()
-
-    def _run_task(self, task):
-        task.worker_name = threading.current_thread().name
-        task.status = RUNNING
-        start_time = time.perf_counter()
+    def do_work(self, use):
+        """Runs on a worker thread."""
         try:
-            if task.shows_progress:
-                task.result = task.function(*task.arguments, report_progress=task.set_progress)
-            else:
-                task.result = task.function(*task.arguments)
-        except FileManagementError as error:
-            task.error = error
-        except OSError as error:
-            # For example: the real disk is full.
-            task.error = FileManagementError("The computer reported a problem: " + str(error.strerror))
+            text = None
+            if use.action == "write":
+                text = use.text
+            elif use.action == "append":
+                text = use.text + "\n"
+            self.files.do_action(use.session_id, use.action, use.path, text, True)
         except Exception as error:
-            # One bad task must never end the worker thread.
-            task.error = FileManagementError("Unexpected problem: " + str(error))
+            self.end_step(use, str(error))
+            return
+        start_timer(APP_STEP_SECONDS, self.end_step, use)
 
-        task.seconds = time.perf_counter() - start_time
-        if task.error is None:
-            task.status = FINISHED
-        else:
-            task.error_message = str(task.error)
-            task.status = FAILED
+    def end_step(self, use, error_message=None):
+        """Give the file back, let this app go on, and wake the next apps in line."""
+        if self.release(use):
+            self.kernel.wakeProcess(use.process_id, retryStep=False, errorMessage=error_message)
+        self.wake_next()
 
-    def _tell_listeners(self, task):
-        for listener in self.listeners:
-            try:
-                listener(task)
-            except Exception as error:
-                print("A file task listener failed:", error)
+    def give_up(self, use):
+        with self.lock:
+            is_waiting = use in self.line
+        if is_waiting:
+            self.end_step(use, "waited too long for " + posixpath.basename(use.path) + " and gave up")
 
+    def app_ended(self, process):
+        """The scheduler calls this when an app finished or was stopped."""
+        with self.lock:
+            uses = list(self.active.values()) + self.line
+        for use in uses:
+            if use.process_id == process.processId and self.release(use):
+                self.log(use, use.app_name + " ended, so it gave back " + posixpath.basename(use.path) + ".")
+        self.wake_next()
 
-# ======================================================================
-# PART 5: FileManager (the class that the other parts use)
-#
-# run()   waits for the result. Best for code outside the GUI.
-# start() returns immediately.  Best for the GUI, because the window does not freeze.
-# ======================================================================
-
-
-class FileManager:
-    def __init__(self, storage_folder, security, worker_count=4):
-        """storage_folder: the real folder that will hold the simulated disk.
-        security: the security module, with the four sys_... functions.
-        """
-        self.service = FileManagementService(storage_folder, security)
-        self.task_manager = FileTaskManager(worker_count)
-
-        # The name of every action, and the system call that does it.
-        self.actions = {
-            "create_file": self.service.sys_create_file,
-            "create_folder": self.service.sys_create_folder,
-            "read": self.service.sys_read_file,
-            "write": self.service.sys_write_file,
-            "append": self.service.sys_append_file,
-            "rename": self.service.sys_rename,
-            "copy": self.service.sys_copy,
-            "move": self.service.sys_move,
-            "delete": self.service.sys_delete,
-            "list": self.service.sys_list_folder,
-            "info": self.service.sys_get_info,
-        }
-
-    def start(self, session_id, action, path, value=None):
-        """Start an action on a worker thread and return its task immediately.
-
-        value is the extra information that some actions need:
-            write, append: the text
-            rename:        the new name
-            copy, move:    the full new path
-        """
-        if action not in self.actions:
-            raise FileManagementError("Unknown file action: " + str(action))
-
-        arguments = [session_id, path]
-        if action in ["write", "append", "rename", "copy", "move"]:
-            if value is None:
-                raise FileManagementError("The action " + action + " needs a value.")
-            arguments.append(value)
-
-        shows_progress = action == "copy"
-        return self.task_manager.submit(
-            action, session_id, path, self.actions[action], arguments, shows_progress
-        )
-
-    def run(self, session_id, action, path, value=None):
-        """Do an action, wait for it, and return the result.
-
-        Raises FileManagementError if it fails. The message can be shown to the user.
-        """
-        task = self.start(session_id, action, path, value)
-        return task.wait_for_result()
-
-    def add_listener(self, function):
-        """Call function(task) after every action. Useful for a history or for AI.
-
-        It is called from a worker thread, so it must not touch the GUI.
-        """
-        self.task_manager.add_listener(function)
-
-    def stop(self):
-        """Call this once, when the operating system closes."""
-        self.task_manager.stop()
-
-
-# ======================================================================
-# PART 6: Temporary security (delete it when Afifi's part is ready)
-#
-# Rule used here: an item can only be used by the session that created it.
-# Items that nobody registered can be used by everyone.
-# ======================================================================
-
-
-class TemporarySecurity:
-    def __init__(self):
-        self.owners = {}
-        self.owners_lock = threading.Lock()
-
-    def sys_check_permission(self, session_id, path, action):
-        with self.owners_lock:
-            if path not in self.owners:
+    def release(self, use):
+        """Return True only once for each use, so an app never gets two wake-ups."""
+        with self.lock:
+            if use in self.line:
+                self.line.remove(use)
+                use.timer.cancel()
                 return True
-            return self.owners[path] == session_id
+            if self.active.get(use.process_id) is use:
+                del self.active[use.process_id]
+                return True
+        return False
 
-    def sys_register_resource(self, session_id, path, permissions=None):
-        """This temporary version only remembers the owner, not the permissions."""
-        with self.owners_lock:
-            self.owners[path] = session_id
+    def wake_next(self):
+        """Give the file to everybody in line whose turn has come. The scheduler then tries them again."""
+        next_uses = []
+        with self.lock:
+            still_waiting = []
+            for use in self.line:
+                is_blocked = False
+                for other in list(self.active.values()) + still_waiting:
+                    if use.is_blocked_by(other):
+                        is_blocked = True
+                if is_blocked:
+                    still_waiting.append(use)
+                else:
+                    use.timer.cancel()
+                    self.active[use.process_id] = use
+                    next_uses.append(use)
+            self.line = still_waiting
+        for use in next_uses:
+            if self.kernel.wakeProcess(use.process_id, retryStep=True) is False and self.release(use):
+                self.wake_next()  # this app was stopped in the meantime
 
-    def sys_rename_resource(self, old_path, new_path):
-        with self.owners_lock:
-            if old_path in self.owners:
-                self.owners[new_path] = self.owners.pop(old_path)
+    def refuse_if_used(self, path):
+        """A person gets an answer at once, and does not stand in line."""
+        with self.lock:
+            for use in self.active.values():
+                if is_inside(path, use.path) or is_inside(use.path, path):
+                    raise FileManagementError(use.describe() + ". Try again in a moment, or stop that app.")
 
-    def sys_remove_resource(self, path):
-        with self.owners_lock:
-            if path in self.owners:
-                del self.owners[path]
+    def log(self, use, text):
+        # The owner's name makes sure that other users do not see these file names.
+        self.kernel.logEvent(text, "info", use.owner)
+
+
+def start_timer(seconds, function, use):
+    """The timer sleeps in its own thread, so nothing is busy waiting."""
+    timer = threading.Timer(seconds, function, [use])
+    timer.daemon = True
+    timer.start()
+    return timer
 
 
 # ======================================================================
-# PART 7: Commands for Joe's GUI and terminal
-#
-# Joe's console loads this file with:  --services file_management
-# Then it calls register(console). Every command below becomes a terminal
-# command and a GUI button. Joe's console gives each one the session_id.
+# PART 3: Buttons and panels for the GUI
 # ======================================================================
-
 console_files = None
+kernel = None
+open_folders = {}                 # the folder that each session has open
+PLACES = ["My home folder", "/shared", "/tmp"]
+SHARED_DOCUMENT = "Shared document"
+NOTE_PROGRAM = "cpu:1, file:write:~/note.txt:Hello from the Note taker, cpu:2, file:read:~/note.txt, cpu:1"
+SHARED_PROGRAM = ("cpu:1, file:append:~/shared document.txt:First line, cpu:1, "
+                  "file:read:~/shared document.txt, cpu:1, file:append:~/shared document.txt:Last line, cpu:1")
+
+
+class NoSecurity:
+    """Allows everything. Used for the demo of this file and for Joe's --demo login."""
+
+    def __init__(self, login=None):
+        self.login = login
+
+    def sys_get_current_user(self, session_id):
+        if self.login is None:
+            return session_id
+        return self.login.sys_get_current_user(session_id)
+
+    def allow(self, *values, permissions=None):
+        return True
+
+    sys_check_permission = allow
+    sys_register_resource = allow
+    sys_rename_resource = allow
+    sys_remove_resource = allow
 
 
 def register(console):
-    """Called by Joe's console. It adds the file commands."""
+    """Joe's console calls this. Each command becomes a terminal command and a button."""
     global console_files
     security = console.security
     if not hasattr(security, "sys_check_permission"):
-        # Joe's --demo login has no file permissions, so use the temporary security.
-        security = TemporarySecurity()
+        security = NoSecurity(security)
     console_files = FileManager(STORAGE_FOLDER, security)
-    console_files.service.create_standard_folders()
-    atexit.register(console_files.stop)
+    atexit.register(console_files.workers.shutdown)
+    connect_to_kernel()
+    hint = " A name such as notes.txt means a file in the folder you have open."
+    make_folder = make_command("create_folder", "Created folder ")
+    make_file = make_command("create_file", "Created file ")
+    delete = make_command("delete", "Deleted ")
+    write = make_text_command("write", "Wrote to ")
+    append = make_text_command("append", "Added text to ")
+    copy = make_place_command("copy", "Copied to ")
+    move = make_place_command("move", "Moved to ")
+    commands = [
+        ["openfolder", command_openfolder, "Open a folder", "Shows it in My files.", {"folder": PLACES}, None],
+        ["ls", command_ls, "List a folder", "Shows what is inside.", None, None],
+        ["mkdir", make_folder, "New folder", "Makes a folder." + hint, None, None],
+        ["touch", make_file, "New file", "Makes an empty file." + hint, None, None],
+        ["cat", command_cat, "Read a file", "Shows the text." + hint, None, None],
+        ["write", write, "Write a file", "Replaces the text." + hint, None, "Replace all the text?"],
+        ["append", append, "Add to a file", "Adds text at the end." + hint, None, None],
+        ["rename", command_rename, "Rename", "Gives a new name." + hint, None, None],
+        ["cp", copy, "Copy", "Copies to another place, such as /shared.", None, None],
+        ["mv", move, "Move", "Moves to another place, such as /shared.", None, None],
+        ["rm", delete, "Delete", "Deletes a file or a whole folder." + hint, None, "Delete this for ever?"],
+        ["stat", command_stat, "File details", "Shows size and last change." + hint, None, None]]
+    if kernel is not None:
+        commands.append(["filefight", command_filefight, "Fight over one file",
+                         "Starts 10 apps that write in one file. They must take turns.", None, "Start this attack?"])
+    for name, function, title, help_text, choices, question in commands:
+        console.register(name, function)
+        if hasattr(console, "describe"):
+            group = "Files"
+            if name == "filefight":
+                group = "Try to break it"
+            console.describe(name, title, group, help_text, choices, question)
+    if hasattr(console, "registerPanel"):
+        console.registerPanel("My files", my_files_panel)
+        console.registerPanel("Files", files_panel)
 
-    console.register("ls", command_ls)
-    console.register("mkdir", command_mkdir)
-    console.register("touch", command_touch)
-    console.register("cat", command_cat)
-    console.register("write", command_write)
-    console.register("append", command_append)
-    console.register("rename", command_rename)
-    console.register("cp", command_cp)
-    console.register("mv", command_mv)
-    console.register("rm", command_rm)
-    console.register("stat", command_stat)
+
+def connect_to_kernel():
+    """Without the scheduler, all file commands still work. Only the apps are missing."""
+    global kernel
+    try:
+        import cpu_scheduling_ipc
+    except Exception as error:
+        print("File management works without apps:", error)
+        return
+    if kernel is None:
+        cpu_scheduling_ipc.addTerminationListener(app_ended)
+    kernel = cpu_scheduling_ipc
+    console_files.app_files = AppFiles(console_files, kernel)
+    kernel.registerStepHandler("file", console_files.app_files.handle_step, "file:read:<path>")
+    kernel.registerApp("Note taker", "Writes a note to your home folder, then reads it back.", NOTE_PROGRAM)
+    kernel.registerApp(SHARED_DOCUMENT, "Start several copies: they take turns to write.", SHARED_PROGRAM)
+
+
+def app_ended(process):
+    console_files.app_files.app_ended(process)
+
+
+def get_user(session_id):
+    """Return the user name, and whether the user is an admin."""
+    user = console_files.security.sys_get_current_user(session_id)
+    if isinstance(user, dict):
+        return user["username"], user["role"] == "admin"
+    return user, False
+
+
+def full_path(session_id, path):
+    """A name without "/" at the start means an item in the folder that is open."""
+    if path.strip() == "":
+        raise FileManagementError("Please type a name.")
+    return posixpath.join(get_open_folder(session_id), path.strip())
+
+
+def get_open_folder(session_id):
+    return open_folders.get(session_id, "/home/" + get_user(session_id)[0])
+
+
+def run_command(session_id, action, path, value=None):
+    path = full_path(session_id, path)
+    if action in ["copy", "move"]:
+        value = full_path(session_id, value)
+        if os.path.isdir(console_files.real_path(console_files.clean_path(value))):
+            value = posixpath.join(value, posixpath.basename(path))     # copy INTO this folder
+    return console_files.run(session_id, action, path, value)
+
+
+def command_openfolder(session_id, folder="My home folder"):
+    if folder == "My home folder":
+        folder = "/home/" + get_user(session_id)[0]
+    run_command(session_id, "list", folder)       # this checks the permission
+    if len(open_folders) > 100:
+        open_folders.clear()
+    open_folders[session_id] = console_files.clean_path(full_path(session_id, folder))
+    return "Opened " + open_folders[session_id]
 
 
 def command_ls(session_id, path="/"):
-    """List a folder."""
-    items = console_files.run(session_id, "list", path)
-    if len(items) == 0:
-        return "This folder is empty."
     lines = []
-    for item in items:
+    for item in run_command(session_id, "list", path):
         if item["is_folder"]:
             lines.append("[folder]  " + item["name"])
         else:
             lines.append("[file]    " + item["name"] + "  (" + str(item["size"]) + " bytes)")
-    return "\n".join(lines)
-
-
-def command_mkdir(session_id, path):
-    """Create a folder."""
-    return "Created folder " + console_files.run(session_id, "create_folder", path)
-
-
-def command_touch(session_id, path):
-    """Create an empty file."""
-    return "Created file " + console_files.run(session_id, "create_file", path)
+    return "\n".join(lines) or "This folder is empty."
 
 
 def command_cat(session_id, path):
-    """Show the text of a file."""
-    text = console_files.run(session_id, "read", path)
-    if text == "":
-        return "(The file is empty.)"
-    return text
+    text = run_command(session_id, "read", path)
+    if len(text) > MAX_SHOWN:
+        return text[:MAX_SHOWN] + "\n(Only the first part is shown.)"
+    return text or "(The file is empty.)"
 
 
-def command_write(session_id, path, text):
-    """Replace the text of a file."""
-    return "Wrote to " + console_files.run(session_id, "write", path, text)
+def make_command(action, answer):
+    """Many commands only need a path. This makes one of them."""
+    def command(session_id, path):
+        return answer + run_command(session_id, action, path)
+    return command
 
 
-def command_append(session_id, path, text):
-    """Add text to the end of a file."""
-    return "Added text to " + console_files.run(session_id, "append", path, text)
+def make_text_command(action, answer):
+    def command(session_id, path, text):
+        return answer + run_command(session_id, action, path, text)
+    return command
+
+
+def make_place_command(action, answer):
+    def command(session_id, path, new_path):
+        return answer + run_command(session_id, action, path, new_path)
+    return command
 
 
 def command_rename(session_id, path, new_name):
-    """Rename a file or folder."""
-    return "Renamed to " + console_files.run(session_id, "rename", path, new_name)
-
-
-def command_cp(session_id, path, new_path):
-    """Copy a file or folder."""
-    return "Copied to " + console_files.run(session_id, "copy", path, new_path)
-
-
-def command_mv(session_id, path, new_path):
-    """Move a file or folder."""
-    return "Moved to " + console_files.run(session_id, "move", path, new_path)
-
-
-def command_rm(session_id, path):
-    """Delete a file or folder."""
-    return "Deleted " + console_files.run(session_id, "delete", path)
+    return "Renamed to " + run_command(session_id, "rename", path, new_name)
 
 
 def command_stat(session_id, path):
-    """Show the details of a file or folder."""
-    item = console_files.run(session_id, "info", path)
-    kind = "file"
-    if item["is_folder"]:
-        kind = "folder"
-    modified = time.strftime("%Y-%m-%d %H:%M", time.localtime(item["modified"]))
-    lines = [
-        "Path:     " + item["path"],
-        "Type:     " + kind,
-        "Size:     " + str(item["size"]) + " bytes",
-        "Modified: " + modified,
-    ]
-    return "\n".join(lines)
+    item = run_command(session_id, "info", path)
+    return item["path"] + "\nSize: " + str(item["size"]) + " bytes\nChanged: " + time_text(item)
 
 
-# ======================================================================
-# PART 8: Demo (it only runs with: python3 file_management.py)
-#
-# It uses a temporary disk, so it can be run many times.
-# ======================================================================
+def command_filefight(session_id):
+    return kernel.sysLaunch(session_id, SHARED_DOCUMENT, 10) + " Look at the Files panel to see them wait."
 
 
-def print_title(title):
-    print()
-    print("---", title, "---")
+def time_text(item):
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(item["modified"]))
 
 
-def print_folder(files, path):
-    print("Inside", path)
-    for item in files.run("aya", "list", path):
-        kind = "file"
+def my_files_panel(session_id):
+    """A small file browser: the open folder, and a row with buttons for each item."""
+    folder = get_open_folder(session_id)
+    get_user(session_id)          # stops here if the session has ended
+    if not os.path.isdir(console_files.real_path(folder)):
+        open_folders.pop(session_id, None)
+        folder = get_open_folder(session_id)
+    buttons = [["New file", "touch", {}], ["New folder", "mkdir", {}],
+               ["Go up", "openfolder", {"folder": posixpath.dirname(folder)}]]
+    for place in PLACES[:2]:
+        buttons.append([place, "openfolder", {"folder": place}])
+    rows = [{"name": folder, "size": "", "changed": "", "_actions": buttons}]
+    for item in console_files.sys_list(session_id, folder)[:100]:
+        path = {"path": item["path"]}
         if item["is_folder"]:
-            kind = "folder"
-        print("   ", kind, item["name"], item["size"], "bytes")
+            buttons = [["Open", "openfolder", {"folder": item["path"]}]]
+        else:
+            buttons = [["Read", "cat", path], ["Write", "write", path]]
+        buttons = buttons + [["Rename", "rename", path], ["Delete", "rm", path]]
+        rows.append({"name": item["name"], "size": size_text(item["size"]), "changed": time_text(item),
+                     "_actions": buttons})
+    return rows
 
 
-def show_operations(files):
-    print_title("1. File operations")
-    files.run("aya", "create_folder", "/docs")
-    files.run("aya", "create_file", "/notes.txt")
-    files.run("aya", "write", "/notes.txt", "Hello")
-    files.run("aya", "append", "/notes.txt", " from the file manager")
-    print("Text read from /notes.txt:", files.run("aya", "read", "/notes.txt"))
+def files_panel(session_id):
+    """The files in use and the disk space. Only an admin sees other users."""
+    username, is_admin = get_user(session_id)
+    rows = []
+    app_files = console_files.app_files
+    if app_files is not None:
+        with app_files.lock:
+            active = list(app_files.active.values())
+            line = list(app_files.line)
+        for use in active:
+            if is_admin or use.owner == username:
+                waiting = []
+                for other in line:
+                    if other.is_blocked_by(use):
+                        waiting.append(other.app_name)
+                doing = {"read": "Reading", "delete": "Deleting"}.get(use.action, "Writing")
+                rows.append({"file": posixpath.basename(use.path), "app": use.app_name, "doing": doing,
+                             "waiting": ", ".join(waiting) or "Nobody"})
+    areas = ["/home/" + username]
+    if is_admin:
+        areas = ["/shared", "/tmp"]
+        for name in os.listdir(console_files.real_path("/home")):
+            if name not in IGNORED_NAMES:
+                areas.append("/home/" + name)
+    for area in areas:
+        used, count = console_files.get_usage(area)
+        rows.append({"file": "Disk space of " + area, "app": str(count) + " items",
+                     "doing": size_text(used) + " of " + size_text(DISK_QUOTA) + " used", "waiting": ""})
+    return rows
 
-    files.run("aya", "copy", "/notes.txt", "/copy.txt")
-    files.run("aya", "rename", "/copy.txt", "plan.txt")
-    files.run("aya", "move", "/plan.txt", "/docs/plan.txt")
-    print_folder(files, "/")
-    print_folder(files, "/docs")
 
-    files.run("aya", "delete", "/docs")
-    print("After deleting /docs:")
-    print_folder(files, "/")
-
-
-def show_security_and_errors(files):
-    print_title("2. Security and errors")
-    try:
-        files.run("guest", "read", "/notes.txt")
-    except FileManagementError as error:
-        print("Guest was refused:", error)
-    try:
-        files.run("aya", "read", "/missing.txt")
-    except FileManagementError as error:
-        print("Missing file:", error)
-
-
-def show_threads(files):
-    print_title("3. Multithreading")
-    big_file = os.path.join(files.service.disk_folder, "big.bin")
-    with open(big_file, "wb") as file:
-        for number in range(300):
-            file.write(os.urandom(1024 * 1024))
-
-    print("Copying a 300 MB file in the background, and creating files at the same time:")
-    copy_task = files.start("aya", "copy", "/big.bin", "/big copy.bin")
-    small_tasks = []
-    for number in range(1, 6):
-        small_tasks.append(files.start("aya", "create_file", "/small" + str(number) + ".txt"))
-
-    for task in small_tasks:
-        task.wait_for_result()
-        print("   ", task.action, task.path, "done by", task.worker_name)
-    while not copy_task.is_done():
-        print("    copy is at", copy_task.progress, "%")
-        time.sleep(0.05)
-    print("    copy", copy_task.status, "by", copy_task.worker_name)
+# ======================================================================
+# PART 4: Demo (python3 file_management.py)
+# ======================================================================
+def demo():
+    with tempfile.TemporaryDirectory() as folder:
+        files = FileManager(folder, NoSecurity())
+        for action, path, value in [
+                ["write", "/home/aya/notes.txt", "Hello"], ["append", "/home/aya/notes.txt", " from Aya"],
+                ["read", "/home/aya/notes.txt", None], ["copy", "/home/aya/notes.txt", "/shared/copy.txt"],
+                ["rename", "/shared/copy.txt", "plan.txt"], ["delete", "/shared/plan.txt", None],
+                ["read", "/shared/plan.txt", None], ["write", "/home/aya/notes.txt", "x" * (6 * MB)]]:
+            try:
+                print(action, path, "->", files.run("aya", action, path, value))
+            except FileManagementError as error:
+                print(action, path, "-> refused:", error)
+        files.workers.shutdown()
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory() as temporary_folder:
-        file_manager = FileManager(temporary_folder, TemporarySecurity())
-        show_operations(file_manager)
-        show_security_and_errors(file_manager)
-        show_threads(file_manager)
-        file_manager.stop()
+    demo()

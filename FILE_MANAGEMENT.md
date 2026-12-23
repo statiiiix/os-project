@@ -1,149 +1,74 @@
 # File Management (Aya)
 
-Everything is in one file, `file_management.py`. It sits in the main folder of the
-repository, next to `security.py`. Nothing extra needs to be installed for this part.
-
-## Run it with the whole team OS
-
-From the main folder of the repository:
+Everything is in `file_management.py`, next to `security.py`.
 
 ```bash
-pip3 install bcrypt numpy
-python3 -m gui gui --services security --services file_management
+pip3 install bcrypt numpy scikit-learn
+python3 -m gui gui --services security --services cpu_scheduling_ipc --services file_management
 ```
 
-Use `cli` in place of `gui` for the terminal. The first line installs what Afifi's
-security part needs. Sign in as `admin` with the password `Admin@123`.
+Demo without the other parts: `python3 file_management.py`
 
-## The file commands
+## Commands
 
-| Command | What it does | Example |
-|---|---|---|
-| `ls` | List a folder | `ls /home/aya` |
-| `mkdir` | Create a folder | `mkdir /home/aya/docs` |
-| `touch` | Create an empty file | `touch /home/aya/notes.txt` |
-| `cat` | Show the text of a file | `cat /home/aya/notes.txt` |
-| `write` | Replace the text of a file | `write /home/aya/notes.txt "Hello"` |
-| `append` | Add text to the end | `append /home/aya/notes.txt " again"` |
-| `rename` | Rename a file or folder | `rename /home/aya/notes.txt plan.txt` |
-| `cp` | Copy a file or folder | `cp /home/aya/plan.txt /shared/plan.txt` |
-| `mv` | Move a file or folder | `mv /shared/plan.txt /tmp/plan.txt` |
-| `rm` | Delete a file or folder | `rm /tmp/plan.txt` |
-| `stat` | Show the details of an item | `stat /home/aya/plan.txt` |
+`openfolder`, `ls`, `mkdir`, `touch`, `cat`, `write`, `append`, `rename`, `cp`, `mv`, `rm`, `stat`, `filefight`
 
-Put text with spaces between quotes. In the GUI, the same commands are in
-**System services**.
+- A name without `/` means an item in the open folder. At the start, that is the home folder.
+- `write` and `append` make the file if it does not exist.
+- Home folders are private. Files in `/shared` can be read by other users.
 
-## Where users can create files
+**Limits:** 5 MB for each file, 200 characters for each path. Each home folder may hold 20 MB and
+500 items. `/shared`, `/tmp` and `/system` have the same limit each.
 
-These rules come from Afifi's security part:
+## File steps for apps
 
-| Folder | Who can create files there |
-|---|---|
-| `/home/aya` | Only the user `aya` (and the admin) |
-| `/shared` and `/tmp` | Every user |
-| `/` and `/system` | Only the admin |
+`file:read:<path>`, `file:write:<path>:<text>`, `file:append:<path>:<text>`, `file:delete:<path>`
 
-- The admin creates users with `adduser`. Each user gets a home folder, such as `/home/aya`.
-- Files in a home folder are private. Other users cannot read or change them.
-- Files in `/shared` can be read by other users, but only the owner can change them.
+`~/note.txt` means the home folder of the user. The text cannot contain a comma.
 
-The simulated disk is the `os_storage/disk` folder. Do not add `os_storage` or
-`os_security.db` to GitHub, because they are created again on every computer.
+## For Joe
 
-## For Joe (GUI)
+- Some buttons in **My files** give only part of the settings, for example Rename gives only `path`.
+  Please open the form and ask for the rest.
+- Please ask the `confirm` question for buttons in a panel too, because Delete is one of them.
+- If you use `gui/catalog.py`, add `openfolder`, `filefight` and the field `folder`.
 
-The `--services file_management` option already adds every command above.
-Nothing needs to change in the GUI.
+## For Aya: questions in the oral discussion
 
-If you want your own screen for files, use `start()`, which does not freeze the window:
+**What happens when an app writes a file?** (PART 2)
+1. `handle_step` checks the permission with the session of the app.
+2. File free: a worker thread writes it. File busy: the app stands in line.
+3. The app gives the file back, and the next app in line is woken.
 
-```python
-from file_management import FileManager
-import security
+**Why does `handle_step` answer "wait" even when the file is free?**
+One scheduler thread runs the steps of all apps. Slow disk work there would stop every app.
 
-files = FileManager("os_storage", security)
+**How is the readers-writers problem solved?**
+Many readers may use a file together. A writer needs it alone. There is one line, first come, first
+served. A new reader cannot pass a waiting writer, so there is no starvation.
 
-def check_task(task):
-    if not task.is_done():
-        window.after(50, check_task, task)
-    elif task.error is not None:
-        messagebox.showerror("File error", task.error_message)
-    else:
-        print("Finished:", task.result)
+**Can apps deadlock on files?**
+No. An app holds nothing while it waits, so there is no "hold and wait".
+It also gives up after 30 seconds.
 
-task = files.start(session_id, "copy", "/shared/a.txt", "/shared/b.txt")
-check_task(task)
-```
+**Is there busy waiting?**
+No. A waiting app sleeps in the scheduler, and the timers sleep too.
 
-The actions are `create_file`, `create_folder`, `read`, `write`, `append`, `rename`,
-`copy`, `move`, `delete`, `list` and `info`.
+**Why does a step take 0.3 seconds?**
+A real disk needs time. Without it, the waiting is too fast to see.
 
-## For Afifi (Security)
+**What if an app is stopped while it writes?**
+`app_ended` gives the file back and wakes the next app. The file is not damaged, because the new text
+is written in a temporary file first and then swapped in.
 
-File Management calls your four functions:
+**Why is one lock for the disk enough?** (PART 1)
+Each change is short, because files are at most 5 MB. Readers do not need the lock at all.
 
-| Function | When |
-|---|---|
-| `sys_check_permission(session_id, path, action)` | At the start of every operation |
-| `sys_register_resource(session_id, path)` | After a create or a copy |
-| `sys_rename_resource(old_path, new_path)` | After a rename or a move |
-| `sys_remove_resource(path)` | After a delete |
+**Is another part called while a lock is held?**
+No. Security and the scheduler are only called when no lock is held.
 
-- An error from `sys_check_permission` means "no". Its message is shown to the user.
-- Copy and move also check `create` on the new path.
-- For a folder, every item inside it is checked and updated too.
-- Inside `/home/...`, new items are registered with `permissions="rwx------"`.
+**Why refuse a person, but let an app wait?**
+A person should get an answer at once, and not look at a frozen window.
 
-**Problem found during testing:** your AI monitor locks the account after about 8
-security events in 10 seconds, even when they all succeed. Copying a folder with 3 files
-creates more than 8, so the admin was locked out during normal use. Could the AI count
-only failed or denied events, or ignore `PERMISSION_GRANTED` and `RESOURCE_REGISTERED`?
-
-## For Ahmed (Process synchronization, AI)
-
-File Management protects its own files with locks (PART 2 of the file).
-Your code does not need to lock files again.
-
-If the AI part needs data about file use:
-
-```python
-files.add_listener(record_file_task)  # record_file_task(task) is called after every action
-```
-
-## For Aya: present this part
-
-```bash
-python3 file_management.py
-```
-
-This demo works alone, without the other parts. The file has 8 parts, with a title
-above each one:
-
-| Part | What it does |
-|---|---|
-| 1. Errors | The error types |
-| 2. Locks | Stops two threads from changing the same file together |
-| 3. File operations | Create, read, write, rename, copy, move, delete |
-| 4. Worker threads | The multithreading |
-| 5. FileManager | The class that the other parts use |
-| 6. Temporary security | Only used when Afifi's part is not loaded |
-| 7. Commands | The commands that appear in Joe's GUI and terminal |
-| 8. Demo | Shows everything in the terminal |
-
-**Where is the multithreading?**
-In PART 4. Every action goes into a queue. One of 4 worker threads takes it and does the work.
-
-**How are race conditions prevented?**
-In PART 2. An operation locks its path first. Another thread that needs the same path
-must wait. Operations on different files still run at the same time.
-
-**How is deadlock prevented?**
-In the bank accounts lab, each thread held one lock and waited for the other.
-Here, a thread waits until all the paths it needs are free, then takes them together.
-A waiting thread holds nothing. This removes the "hold and wait" condition of deadlock.
-
-**Where are read() and write()?**
-In PART 3, with `os.open`, `os.read`, `os.write` and `os.close`. They use file
-descriptors like the C lab. Reading stops when `os.read` returns nothing (EOF).
-Writing repeats, because `os.write` may write only a part of the data.
+**What about `/home/aya/../../etc`?**
+The path is cleaned first and becomes `/etc`. Then the permission for `/etc` is refused.
