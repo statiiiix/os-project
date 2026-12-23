@@ -18,6 +18,7 @@ from __future__ import annotations
 import atexit
 from typing import Any
 
+import io_management
 from io_management import IOManager, RequestStatus
 
 MAX_SIZE_KB = 10_240      # keeps one command from freezing the shared console
@@ -105,7 +106,10 @@ def register(console) -> None:
     """Start the virtual devices and add the I/O commands to the team console."""
     global _security, _manager
     _security = console.security
-    if _manager is None:
+    shared = getattr(io_management, "getSharedIoManager", None)
+    if shared is not None:                # the devices that the apps use, so a fault here reaches them
+        _manager = shared()
+    elif _manager is None:
         _manager = IOManager()
         _manager.register_device("disk0", "DISK")
         _manager.register_device("net0", "NET", base_latency_sec=0.002, kb_per_sec=25000.0)

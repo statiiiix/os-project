@@ -4,6 +4,10 @@ The user writes what each process does, one instruction on a line. Every process
 is a real thread. The CPU goes to one process at a time, for one instruction, so
 another process can always come in between two instructions.
 
+With the team's scheduler (``cpu``), every process is also an app of the OS. Before
+each instruction it needs time on a real CPU, and the scheduler decides who gets that
+first. ``cpu`` has start(sandbox, process), run(process) and end(process, state, why).
+
 Nothing is planned to fail. The sandbox does what the processes say, and only
 reports what really happened: overwritten work, deadlocks, crashes.
 """
@@ -12,6 +16,7 @@ from __future__ import annotations
 import gc
 import random
 import threading
+import time
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -22,6 +27,10 @@ FINISHED, KILLED, CRASHED = "finished", "killed", "crashed"
 ENDED = (FINISHED, KILLED, CRASHED)
 MOST_PROCESSES = 12
 FOREVER = 0
+
+# The settings of the OS: attribute of the sandbox, and its name on the screen.
+SETTINGS = {"protect": "Lock files", "prevent": "Prevent deadlocks", "recover": "End deadlocks",
+            "random_order": "Random order"}
 
 # instruction: (what follows it, what it does)
 INSTRUCTIONS = {
@@ -135,6 +144,10 @@ class Process:
     added: Optional[int] = 0            # what was added since then, None if not a number
     end: str = ""                       # set when it must end: the reason
     has_turn: bool = False
+    app: Optional[int] = None           # its number in the scheduler, if there is one
+    on_cpu: bool = False                # the scheduler has it; it comes back for its next instruction
+    careful: bool = False               # in this round, the OS locks the files that it uses
+    protected: set[str] = field(default_factory=set)        # files that the OS locked for it
 
     @property
     def name(self) -> str:
@@ -158,10 +171,11 @@ class Process:
 
 
 class Sandbox:
-    def __init__(self, disk: Any = None):
+    def __init__(self, disk: Any = None, cpu: Any = None):
         if threading.current_thread() is threading.main_thread():
             gc.collect()        # Tkinter ends the program if a closed window is deleted by one of our threads
         self.disk = disk or MemoryDisk()
+        self.cpu = cpu
         self.lock = threading.RLock()
         self.changed = threading.Condition(self.lock)
         self.processes: list[Process] = []
@@ -177,6 +191,13 @@ class Sandbox:
         self.lost = self.deadlocks = self.crashes = self.other = 0
         self.random_order = False
         self.recover = False                        # the OS ends a process to break a deadlock
+        self.protect = False                        # the OS locks files for processes that do not do it
+        self.prevent = False                        # the OS takes all locks of a round first, in one order
+        self.ended_by_os = ""                       # who was ended to break the last deadlock
+        self.first_files: dict[str, str] = {}       # to run the same processes again
+        self.first_semaphores: dict[str, int] = {}
+        self._came: deque[Process] = deque()        # back from the scheduler. Adding never waits
+        self._somebody_came = threading.Event()
         self.closed = False
         self._queue: list[Process] = []
         self._cpu: Optional[Process] = None
@@ -191,6 +212,26 @@ class Sandbox:
         with self.lock:
             self.count += 1
             self.events.append(Event(self.count, who, text, kind))
+
+    def set_option(self, name: str, on: bool) -> None:
+        """The user changes a setting. It also counts for processes that are stuck already."""
+        if name not in SETTINGS:
+            raise ValueError(f"There is no setting {name}.")
+        with self.lock:
+            setattr(self, name, bool(on))
+            self.log("You", f'turned "{SETTINGS[name]}" {"on" if on else "off"}', USER)
+            if self.recover:
+                self._break_deadlock()
+
+    def _break_deadlock(self) -> None:
+        """End the newest process of every circle: it has done the least work."""
+        circle = self.cycle()
+        while circle:
+            victim = max(circle, key=lambda p: p.pid)
+            self.log("OS", f"ends {victim.name} to break the deadlock, because it is the newest", GOOD)
+            self.ended_by_os = victim.name
+            self._end(victim)
+            circle = self.cycle()
 
     def alive(self) -> list[Process]:
         return [p for p in self.processes if not p.ended]
@@ -223,7 +264,7 @@ class Sandbox:
             if circle:
                 path = " → ".join(p.name for p in circle + circle[:1])
                 return (f"DEADLOCK: {path}. Each one waits for a file that the next one has locked. "
-                        "Kill one of them, or let the OS break deadlocks."), BAD
+                        "Kill one of them, or turn on End deadlocks."), BAD
             if alive and all(p.state == BLOCKED for p in alive):
                 return ("STUCK: every process waits, and nobody is left to wake them. "
                         "Kill them, or change a semaphore."), BAD
@@ -231,14 +272,20 @@ class Sandbox:
                      for name, value in self.expected.items()
                      if value is not None and name in self.files and number(self.files[name]) != value]
             if wrong:
-                return f"WORK WAS LOST: {', '.join(wrong)}.", BAD
+                return (f"RACE CONDITION. WORK WAS LOST: {', '.join(wrong)}. "
+                        "A process changed a file while another one was still using the old text."), BAD
             counts = [f"{n} {text}" for n, text in ((self.lost, "times work was overwritten"),
                                                     (self.crashes, "crashed"), (self.other, "other problems")) if n]
             if counts:
                 return "Problems so far: " + ", ".join(counts) + ".", BAD
             if not self.processes:
                 return "Create some processes, then press Run. Try to break it.", INFO
-            return ("No problems so far." if alive else "All processes ended. No problems."), GOOD
+            if self.deadlocks:
+                return (f"DEADLOCK SOLVED: the OS ended {self.ended_by_os or 'a process'}, so the others could "
+                        f"continue. Its work was not done. This happened {self.deadlocks} time"
+                        f"{'s' if self.deadlocks > 1 else ''}."), WAIT
+            return ("No race condition and no deadlock so far." if alive
+                    else "All processes ended. No race condition and no deadlock."), GOOD
 
     # -------------------------------------------------------------- files ---
     def refresh(self) -> None:
@@ -278,6 +325,7 @@ class Sandbox:
         name = check_name(name)
         with self.lock:
             self._save(name, text, "you")
+            self.first_files[name] = text
             self.log("You", f"saved {name}: {short(text)}", USER)
 
     def delete_file(self, name: str) -> None:
@@ -293,7 +341,7 @@ class Sandbox:
         if value < 0:
             raise ValueError("A semaphore cannot be less than 0.")
         with self.lock:
-            self.semaphores[name] = value
+            self.semaphores[name] = self.first_semaphores[name] = value
             self.log("You", f"set semaphore {name} to {value}", USER)
             while self.semaphores[name] and self.waiting.get(("wait", name)):
                 self.semaphores[name] -= 1
@@ -310,18 +358,52 @@ class Sandbox:
                 raise ValueError("The sandbox is closed.")
             if len(self.alive()) >= MOST_PROCESSES:
                 raise ValueError(f"{MOST_PROCESSES} processes can exist at once. Kill one first.")
-            for word, name in steps:
-                if word in ("wait", "signal") and name not in self.semaphores:
-                    self.semaphores[name] = (semaphores or {}).get(name, 1)
-                    self.log("OS", f"made semaphore {name} with value {self.semaphores[name]}")
             process = Process(self._next_pid, steps, repeat)
             self._next_pid += 1
+        if self.cpu is not None:            # the scheduler is never called while we hold our lock
+            process.on_cpu = True
+            process.app = self.cpu.start(self, process)     # it may refuse, for example at the app limit
+        with self.changed:
+            if not self.processes:
+                self.first_files, self.first_semaphores = dict(self.files), dict(self.semaphores)
+            for word, name in steps:
+                if word in ("wait", "signal") and name not in self.semaphores:
+                    self.semaphores[name] = self.first_semaphores[name] = (semaphores or {}).get(name, 1)
+                    self.log("OS", f"made semaphore {name} with value {self.semaphores[name]}")
             self.processes.append(process)
             self.log("You", f"created {process.name}: {'; '.join(process.text.splitlines())}", USER)
-            self._queue.append(process)
+            if process.app is None:
+                self._queue.append(process)
             thread = threading.Thread(target=self._life, args=(process,), name=process.name, daemon=True)
             thread.start()
             return process
+
+    def again(self) -> None:
+        """Run the same processes again from the same files, for example with other settings."""
+        with self.lock:
+            programs = [(p.text, p.repeat) for p in self.processes]
+            files, semaphores = dict(self.first_files), dict(self.first_semaphores)
+        if not programs:
+            raise ValueError("Create some processes first.")
+        self.reset()
+        with self.lock:
+            for name, text in files.items():
+                self._save(name, text, "you")
+        for program, repeat in programs:
+            self.create(program, repeat, semaphores)
+
+    # ---- called by the scheduler's side. These two never wait for our lock for long.
+    def came_back(self, process: Process) -> None:
+        """The process had its time on a CPU, and may do its next instruction."""
+        self._came.append(process)
+        self._somebody_came.set()
+
+    def app_ended(self, process: Process, reason: str) -> None:
+        """Somebody ended the app from outside the sandbox."""
+        with self.lock:
+            if not process.ended:
+                self.log("OS", f"ended {process.name}: {reason}", BAD)
+                self._end(process, tell=False)
 
     def stop(self, pid: int, stopped: bool = True) -> None:
         with self.lock:
@@ -339,7 +421,7 @@ class Sandbox:
                 self.log("You", f"killed {process.name}", USER)
                 self._end(process)
 
-    def _end(self, process: Process) -> None:
+    def _end(self, process: Process, tell: bool = True) -> None:
         """End a process that is not on the CPU, now."""
         for line in self.waiting.values():
             if process in line:
@@ -347,11 +429,14 @@ class Sandbox:
         if process in self._queue:
             self._queue.remove(process)
         process.end = KILLED
-        self._clean(process, KILLED)
+        self._clean(process, KILLED, tell=tell)
         self.changed.notify_all()
 
-    def _clean(self, process: Process, state: str) -> None:
+    def _clean(self, process: Process, state: str, why: str = "", tell: bool = True) -> None:
         """What the OS does when a process ends: take back its locks."""
+        process.on_cpu = False
+        if process.app is not None and tell:
+            self.cpu.end(process, state, why)
         process.state, process.waits_for, process.stopped = state, "", False
         for name in self.holds(process):
             if state == FINISHED:
@@ -374,6 +459,8 @@ class Sandbox:
             self.waiting.clear()
             self.events.clear()
             self.lost = self.deadlocks = self.crashes = self.other = 0
+            self.ended_by_os = ""
+            self._came.clear()
             self._next_pid = 1
             self.refresh()
             for name, text in self.files.items():
@@ -386,29 +473,56 @@ class Sandbox:
                 self._end(process)
 
     # --------------------------------------------------------- scheduling ---
-    def step(self, pid: Optional[int] = None) -> bool:
-        """Give the CPU to one process for one instruction. False if nobody can run.
+    def step(self, pid: Optional[int] = None, patience: float = 1.0) -> bool:
+        """Let one process do one instruction. False if nobody can run.
 
         With a ``pid``, the user picks the process. That also works for a stopped one.
+        If the processes are still on their way through the scheduler, wait for one, but
+        not longer than ``patience`` seconds.
         """
-        with self.changed:
-            self.changed.wait_for(lambda: self._cpu is None, 5)
-            if pid is None:
-                possible = [p for p in self._queue if not p.stopped]
-                if not possible:
-                    return False
-                process = random.choice(possible) if self.random_order else possible[0]
-            else:
-                process = self.get(pid)
-                if process not in self._queue:
-                    raise ValueError(f"{process.name} is {process.state}" + (
-                        f": it waits for {process.waits_for.split()[1]}." if process.state == BLOCKED else "."))
-            self._queue.remove(process)
-            self._cpu = process
-            process.state = RUNNING
-            self.changed.notify_all()
-            self.changed.wait_for(lambda: self._cpu is not process, 5)
-            return True
+        end = time.monotonic() + patience
+        while True:
+            self._somebody_came.clear()
+            with self.changed:
+                self.changed.wait_for(lambda: self._cpu is None, 5)
+                while self._came:
+                    process = self._came.popleft()
+                    if process.on_cpu and not process.ended:
+                        process.on_cpu = False
+                        self._queue.append(process)
+                chosen = self._choose(pid)
+                if chosen is not None:
+                    self._queue.remove(chosen)
+                    self._cpu = chosen
+                    chosen.state = RUNNING
+                    self.changed.notify_all()
+                    self.changed.wait_for(lambda: self._cpu is not chosen, 5)
+                    return True
+                coming = any(p.on_cpu and (p.pid == pid if pid else not p.stopped) for p in self.alive())
+            left = end - time.monotonic()
+            if not coming or left <= 0:
+                return False
+            self._somebody_came.wait(left)
+
+    def _choose(self, pid: Optional[int]) -> Optional[Process]:
+        if pid is None:
+            possible = [p for p in self._queue if not p.stopped]
+            return (random.choice(possible) if self.random_order else possible[0]) if possible else None
+        process = self.get(pid)
+        if process in self._queue:
+            return process
+        if process.on_cpu:
+            return None
+        raise ValueError(f"{process.name} is {process.state}" + (
+            f": it waits for {process.waits_for.split()[1]}." if process.state == BLOCKED else "."))
+
+    def _line_up(self, process: Process) -> None:
+        """The process wants to go on. With the scheduler, it first needs time on a CPU."""
+        if process.app is None:
+            self._queue.append(process)
+        else:
+            process.on_cpu = True
+            self.cpu.run(process)
 
     def _get_cpu(self, process: Process) -> None:
         """This thread really sleeps here until the process gets the CPU."""
@@ -434,11 +548,14 @@ class Sandbox:
                         if not process.has_turn:
                             if not first:
                                 process.state = READY
-                                self._queue.append(process)
+                                self._line_up(process)
                                 self._leave_cpu(process)
                             self._get_cpu(process)
                         first = process.has_turn = False
+                        self._lock_for(process, line, word, rest)
                         getattr(self, f"_do_{word}")(process, rest)
+                        if line == len(process.program) - 1:
+                            self._unlock_for(process)
                 process.round += 1
             with self.lock:
                 process.round -= 1
@@ -450,7 +567,7 @@ class Sandbox:
             with self.lock:
                 self.crashes += 1
                 self.log(process.name, f"crashed: {error}", BAD)
-                self._clean(process, CRASHED)
+                self._clean(process, CRASHED, str(error))
         finally:
             with self.changed:
                 self._leave_cpu(process)
@@ -465,8 +582,7 @@ class Sandbox:
             path = " → ".join(p.name for p in circle + circle[:1])
             self.log("OS", f"found a deadlock: {path}", BAD)
             if self.recover:
-                self.log("OS", f"ends {process.name} to break the deadlock", GOOD)
-                self._end(process)
+                self._break_deadlock()
         self._leave_cpu(process)
         self._get_cpu(process)
         process.has_turn = True             # it goes on with its next instruction
@@ -478,7 +594,7 @@ class Sandbox:
             return None
         process = line.pop(0)
         process.state, process.waits_for = READY, ""
-        self._queue.append(process)
+        self._line_up(process)
         self.log(process.name, f"wakes up: it now has {'locked ' if word == 'lock' else ''}{name}", GOOD)
         return process
 
@@ -487,6 +603,39 @@ class Sandbox:
         process = self._wake("lock", name)
         if process:
             self.holder[name] = process
+
+    # ---------------------------------------- what the OS does by itself ---
+    def _uses(self, word: str, rest: str) -> bool:
+        return word in ("read", "write", "check", "put", "take") or (word == "add" and rest in self.files)
+
+    def _lock_for(self, process: Process, line: int, word: str, rest: str) -> None:
+        """Take locks for a process, if the settings say so.
+
+        The settings count from the start of a round: a lock that comes after the reading is too late.
+        """
+        asks = [name for step, name in process.program if step == "lock"]
+        if line == 0:
+            process.careful = self.protect and not asks
+            if self.prevent:
+                # Everybody takes locks in the same order (A to Z), so a circle is impossible.
+                files = asks or [name for step, name in process.program if process.careful and self._uses(step, name)]
+                for name in sorted(set(files)):
+                    self._lock_one(process, name)
+        if process.careful and self._uses(word, rest):
+            self._lock_one(process, rest)
+
+    def _lock_one(self, process: Process, name: str) -> None:
+        if self.holder.get(name) is not process:
+            self._do_lock(process, name)
+            process.has_turn = False        # after waiting, the turn is used for the instruction itself
+            process.protected.add(name)
+
+    def _unlock_for(self, process: Process) -> None:
+        for name in sorted(process.protected):
+            if self.holder.get(name) is process:
+                self.log(process.name, f"unlocked {name}")
+                self._release(name)
+        process.protected.clear()
 
     # ------------------------------------------------------- instructions ---
     def _memory(self, process: Process) -> str:
@@ -575,6 +724,10 @@ class Sandbox:
 
     def _do_lock(self, process: Process, name: str) -> None:
         owner = self.holder.get(name)
+        if owner is process and name in process.protected:
+            process.protected.discard(name)     # the OS already took it. Now the process looks after it
+            self.log(process.name, f"already has {name} locked")
+            return
         if owner is None:
             self.holder[name] = process
             self.log(process.name, f"locked {name}")

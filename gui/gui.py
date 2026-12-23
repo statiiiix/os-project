@@ -1,349 +1,663 @@
-"""Native desktop workspace for the OS simulator."""
+"""The window of Team OS: sign-in, home, one form for each service, a terminal, and screens of the services."""
 import math
 import re
-import tkinter as tk
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from time import strftime
-from tkinter import messagebox, simpledialog, ttk
 
-from .catalog import CONFIRM, OPEN_AT_ONCE, OPEN_AT_ONCE_ADMIN, about, grouped, title as command_title
+from PySide6.QtCore import QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QKeySequence, QPainter, QPen, QPolygonF, QShortcut, QTextCharFormat, QTextCursor
+from PySide6.QtWidgets import (
+    QAbstractButton, QApplication, QGridLayout, QLineEdit, QPlainTextEdit, QScrollArea, QSizePolicy, QStackedWidget,
+    QStyledItemDelegate, QTextEdit, QTreeWidget, QTreeWidgetItem, QWidget,
+)
+
+from . import theme
+from .catalog import OPEN_AT_ONCE, OPEN_AT_ONCE_ADMIN
 from .core import secret
-from .glossary import CHOICES, field_help, field_label
-from .widgets import FONT, INK, LILAC, MONO, MUTED, NIGHT, PAPER, PLUM, ResultView, help_icon, hide_tip
+from .glossary import field_help, field_label
+from .theme import ACCENT, ACCENT_SOFT, INK, LILAC, LINE, MUTED, RED
+from .widgets import (
+    Choice, HelpIcon, ResultView, Switch, Watch, ask_password, button, card, columns, confirm, empty, label, rows,
+)
+
+READ_ONLY = {"ls", "cat", "stat"}       # results that are text to read, not a message that something was done
+BUSY_AFTER = 200                        # ms before a running service shows that it is working
+KEY = Qt.ItemDataRole.UserRole          # the page of a menu row: "home", "terminal", an app, "group:..." or a command
+ICON = KEY + 1
 
 
+def draw_symbol(painter, name, rect, color):
+    """An icon of the theme, or a character that a service chose for its screen."""
+    if name in theme.ICONS:
+        theme.draw_icon(painter, name, rect, color)
+    else:
+        painter.setFont(theme.font(int(rect.height() * 0.8), True))
+        painter.setPen(QColor(color))
+        painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, name)
 
 
-def label(parent, text, size=10, color=INK, bold=False, **kwargs):
-    return tk.Label(parent, text=text, bg=parent["bg"], fg=color, anchor="w",
-                    font=(FONT, size, "bold" if bold else "normal"), **kwargs)
+class SignInPage(QWidget):
+    """The only page with the Team OS wave, drawn once behind the card."""
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.fillRect(self.rect(), QColor(theme.PAGE))
+        w, h = self.width(), self.height()
+        for row in range(28):
+            v = row / 27
+            line = QPolygonF()
+            for col in range(81):
+                u = col / 80
+                line.append(QPointF(w * (1.1 * u - 0.05), h * (0.70 + 0.10 * math.sin(6.2 * u - 2.5 * v)
+                                                               + 0.07 * math.cos(4.8 * u + 3.5 * v) + 0.16 * (v - 0.5))))
+            painter.setPen(QPen(QColor(91 + int(80 * v), 63 + int(90 * v), 196 + int(45 * v), 70), 1.2))
+            painter.drawPolyline(line)
 
 
-# Results that are text to read, not a message that something was done.
-READ_ONLY = {"ls", "cat", "stat"}
-BUSY_AFTER = 200        # ms before a running service shows that it is working
+class Tile(QAbstractButton):
+    """A large button on the home page."""
+
+    def __init__(self, icon, title, text, color=ACCENT, action=None):
+        super().__init__()
+        self.icon_name, self.detail, self.color = icon, text, color
+        self.setText(title)
+        self.setAccessibleDescription(text)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover)
+        self.clicked.connect(lambda: action())
+
+    def sizeHint(self):
+        return QSize(230, 78)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        focus = self.hasFocus()
+        painter.setPen(QPen(QColor(ACCENT if focus else "#b9b0d0" if self.underMouse() else LINE), 2 if focus else 1))
+        painter.setBrush(QColor(ACCENT_SOFT if self.isDown() else theme.CARD))
+        painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 12, 12)
+        square = QRectF(15, 20, 38, 38)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(self.color))
+        painter.drawRoundedRect(square, 10, 10)
+        draw_symbol(painter, self.icon_name, square.adjusted(9, 9, -9, -9), "#ffffff")
+        for text, font, color, top in ((self.text(), theme.font(14, True), INK, 18),
+                                       (self.detail, theme.font(12), MUTED, 39)):
+            painter.setFont(font)
+            painter.setPen(QColor(color))
+            box = QRect(66, top, self.width() - 80, 22)
+            painter.drawText(box, Qt.AlignmentFlag.AlignVCenter, painter.fontMetrics().elidedText(
+                text, Qt.TextElideMode.ElideRight, box.width()))
 
 
-def draw_wave(event):
-    """Draw a folded ribbon to fit the available canvas, including on resize."""
-    canvas = event.widget
-    w, h = event.width, event.height
-    canvas.delete("all")
-    for row in range(35):
-        v = row / 34
-        points = []
-        for col in range(81):
-            u = col / 80
-            x = w * (-0.10 + 1.20 * u)
-            y = h * (0.52 + 0.26 * math.sin(6.2*u - 2.5*v)
-                     + 0.16 * math.cos(4.8*u + 3.5*v) + 0.25*(v - 0.5))
-            points.extend((x, y))
-        shade = f"#{int(119+114*v):02x}{int(91+111*v):02x}{int(183+66*v):02x}"
-        canvas.create_line(points, fill=shade, width=1.5)
+class MenuRow(QStyledItemDelegate):
+    """Draws one row of the menu."""
+
+    def sizeHint(self, option, index):
+        return QSize(100, 32 if index.parent().isValid() else 36)
+
+    def paint(self, painter, option, index):
+        menu = self.parent()
+        item = menu.itemFromIndex(index)
+        key, child, group = item.data(0, KEY), index.parent().isValid(), item.data(0, KEY).startswith("group:")
+        active = key == menu.active
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        box = QRectF(0, option.rect.top() + 1, menu.viewport().width() - 2, option.rect.height() - 2).adjusted(1, 0, 0, 0)
+        if active or menu.hovered == key:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(ACCENT if active else "#e2ddee"))
+            painter.drawRoundedRect(box, 8, 8)
+        if menu.hasFocus() and menu.currentItem() is item:
+            painter.setPen(QPen(QColor("#b9a6f5" if active else ACCENT), 2))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(box.adjusted(1, 1, -1, -1), 7, 7)
+        color = "#ffffff" if active else INK
+        if not child:
+            draw_symbol(painter, item.data(0, ICON), QRectF(box.left() + 9, box.center().y() - 9, 18, 18),
+                        "#ffffff" if active else ACCENT)
+        if group:
+            theme.draw_icon(painter, "down" if item.isExpanded() else "right",
+                            QRectF(box.right() - 23, box.center().y() - 7, 14, 14), MUTED, 2.2)
+        painter.setFont(theme.font(13, not child))
+        painter.setPen(QColor(color))
+        space = box.adjusted(36, 0, -28 if group else -6, 0).toRect()
+        painter.drawText(space, Qt.AlignmentFlag.AlignVCenter, painter.fontMetrics().elidedText(
+            item.text(0), Qt.TextElideMode.ElideRight, space.width()))
+        painter.restore()
 
 
-def open_window(console, title):
-    root = tk.Tk()
-    root.title(title)
-    root.geometry("960x680")
-    root.minsize(720, 600)
-    root.configure(bg=PAPER)
-    root.option_add("*Font", (FONT, 10))
-    style = ttk.Style(root)
-    style.theme_use("clam")
-    style.configure("TEntry", padding=7, fieldbackground="white", bordercolor="#c6c0cd")
-    style.map("TEntry", bordercolor=[("focus", PLUM)])
-    style.configure("Form.TCheckbutton", background=PAPER, foreground=INK, font=(FONT, 13))
-    style.map("Form.TCheckbutton", background=[("active", PAPER)])
-    style.configure("Action.TButton", background=PLUM, foreground="white", borderwidth=0,
-                    font=(FONT, 13, "bold"), padding=(18, 8))
-    style.map("Action.TButton", background=[("disabled", "#ddd5ea"), ("pressed", "#412b80"), ("active", "#694db5")],
-              foreground=[("disabled", MUTED)])
+class Menu(QTreeWidget):
+    """Pages and services. ``opened(page, move)``: ``move`` is True when the keyboard should go to the page."""
+    opened = Signal(str, bool)
 
-    root.attributes("-fullscreen", True)
-    bar = tk.Frame(root, bg=NIGHT, padx=12, pady=5)
-    bar.pack(fill="x")
-    label(bar, "Team OS", 12, "white", True).pack(side="left")
-    status = label(bar, "", 10, LILAC)
-    status.pack(side="left", padx=12)
-    clock = label(bar, "", 10, "white")
-    clock.pack(side="right", padx=10)
+    def __init__(self):
+        super().__init__()
+        self.active, self.hovered = "", ""
+        self.setObjectName("menu")
+        self.setAccessibleName("Menu")
+        self.setHeaderHidden(True)
+        self.setRootIsDecorated(False)
+        self.setIndentation(0)
+        self.setExpandsOnDoubleClick(False)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollMode(self.ScrollMode.ScrollPerPixel)
+        self.setItemDelegate(MenuRow(self))
+        self.setMouseTracking(True)
+        self.itemEntered.connect(lambda item: self._hover(item.data(0, KEY)))
+        self.currentItemChanged.connect(lambda item, old: item and self._open(item, False))
+        self.itemClicked.connect(lambda item: self._press(item))
 
-    def tick():
-        clock.configure(text=strftime("%H:%M"))
-        root.after(1000, tick)
+    def add(self, text, key, icon="", parent=None, words=""):
+        item = QTreeWidgetItem(parent or self, [text])
+        item.setData(0, KEY, key)
+        item.setData(0, ICON, icon)
+        item.words = f"{text} {words}".lower()
+        return item
 
-    def set_fullscreen(enabled):
-        root.attributes("-fullscreen", enabled)
-        screen_button.configure(text="Exit full screen" if enabled else "Full screen")
+    def items(self):
+        """Every row, from top to bottom."""
+        for i in range(self.topLevelItemCount()):
+            top = self.topLevelItem(i)
+            yield top
+            for j in range(top.childCount()):
+                yield top.child(j)
 
-    def toggle_screen(event=None):
-        set_fullscreen(not root.attributes("-fullscreen"))
+    def find(self, key):
+        return next((item for item in self.items() if item.data(0, KEY) == key), None)
 
-    ttk.Button(bar, text="Close desktop", command=root.destroy).pack(side="right")
-    screen_button = ttk.Button(bar, text="Exit full screen", command=toggle_screen)
-    screen_button.pack(side="right", padx=5)
-    root.bind("<Escape>", lambda event: set_fullscreen(False))
-    root.bind("<F11>", toggle_screen)
-    tick()
+    def mark(self, key):
+        """Highlight a page that was opened in another way."""
+        self.active = key
+        item = self.find(key)
+        if item is not None and self.currentItem() is not item:
+            self.blockSignals(True)
+            if item.parent():
+                item.parent().setExpanded(True)
+            self.setCurrentItem(item)
+            self.blockSignals(False)
+        self.viewport().update()
 
-    desk = tk.Frame(root, bg=NIGHT)
-    desk.pack(fill="both", expand=True)
-    wallpaper = tk.Canvas(desk, bg="#302442", highlightthickness=0)
-    wallpaper.place(relwidth=1, relheight=1)
-    wallpaper.bind("<Configure>", draw_wave)
-    workspace = tk.Frame(desk, bg=PAPER, highlightthickness=1,
-                         highlightbackground="#79668c")
-    rail = tk.Frame(workspace, bg=NIGHT)
-    rail.pack(side="left", fill="y")
-    rail.pack_propagate(False)
-    label(rail, "Team OS", 21, "white", True).pack(anchor="w", padx=20, pady=(22, 0))
-    if title.endswith("(demo)"):
-        label(rail, "Demo environment", 10, LILAC).pack(anchor="w", padx=21)
-    wave = tk.Canvas(rail, bg=NIGHT, height=120, highlightthickness=0)
-    wave.bind("<Configure>", draw_wave)
-    wave.pack(fill="x", pady=8)
-    catalog = tk.Frame(rail, bg=NIGHT)
-    label(catalog, "Services", 11, LILAC, True).pack(anchor="w", padx=18, pady=(0, 6))
-    nav = ttk.Treeview(catalog, show="tree", selectmode="browse", style="Services.Treeview")
-    style.configure("Services.Treeview", background=NIGHT, fieldbackground=NIGHT,
-                    foreground="white", rowheight=30, borderwidth=0, font=(FONT, 12), indent=12)
-    style.map("Services.Treeview", background=[("selected", "#493c64")],
-              foreground=[("selected", "white")])
-    nav.tag_configure("group", foreground=LILAC, font=(FONT, 12, "bold"))
-    nav.column("#0", width=190, minwidth=60)
-    scroll = ttk.Scrollbar(catalog, command=nav.yview)
-    nav.configure(yscrollcommand=scroll.set)
-    scroll.pack(side="right", fill="y")
-    nav.pack(fill="both", expand=True, padx=(6, 0))
+    def search(self, text):
+        """Only show rows with this text. Returns the first page that matches."""
+        words, first = text.lower().split(), None
+        for i in range(self.topLevelItemCount()):
+            top = self.topLevelItem(i)
+            whole = all(word in top.words for word in words)
+            found = []
+            for j in range(top.childCount()):
+                child = top.child(j)
+                child.setHidden(not (whole or all(word in child.words for word in words)))
+                if not child.isHidden():
+                    found.append(child)
+            top.setHidden(not (whole or found))
+            if top.childCount():
+                here = self.active in [top.child(j).data(0, KEY) for j in range(top.childCount())]
+                top.setExpanded(bool(words and found) or (not words and here))
+            if first is None and not top.isHidden():
+                first = found[0] if found else top if not top.childCount() else None
+        return first if words else None
 
-    main = tk.Frame(workspace, bg=PAPER, padx=24, pady=18)
-    main.pack(fill="both", expand=True)
-    path = label(main, "", 12, MUTED)
-    path.pack(anchor="w")
-    headline = label(main, "", 25, INK, True)
-    headline.pack(anchor="w", pady=(2, 10))
-    form = tk.Frame(main, bg=PAPER)
-    form.pack(fill="x")
-    entries = {}
-    active = None
-    view = "login"
-    screens = {}            # open apps added by the services
-    terminal_visible = tk.BooleanVar(value=False)
-    jobs = ThreadPoolExecutor(max_workers=1)    # services run here, one at a time and in order
-    pending = []            # (job, what to do with its result), oldest first
-    polling = False
-    form_id = 0             # changes with every form, so that a late result is not shown on another one
-    waiting = None          # the form_id of the form that is running now
-    action_button = None
-    first_field = None
-    account = ""
-    clicked = ""            # the part of the menu that was clicked, or "" after a key
+    def _hover(self, key):
+        self.hovered = key
+        self.viewport().update()
 
-    def select(name, focus=True):
-        """Show the form of a service. ``focus`` moves the keyboard to it."""
-        nonlocal active, form_id, action_button, first_field
-        active = name
-        form_id += 1
-        first_field = None
-        hide_tip(root)
-        headline.config(text=command_title(name))
-        path.config(text="Account access" if name == "login" else f"In the terminal, type:  {console.usage(name)}")
-        entries.clear()
-        for child in form.winfo_children():
-            child.destroy()
-        form.columnconfigure(2, weight=1)
-        command = console.commands[name]
-        label(form, about(name, command.function), 14, MUTED).grid(row=0, column=0, columnspan=3,
-                                                                  sticky="w", pady=(0, 10))
-        has_screen = name in console.app_commands
-        for i, field in enumerate([] if has_screen else command.fields, 1):
-            label(form, field_label(field.name), 13).grid(row=i, column=0, sticky="w")
-            if field_help(field.name):
-                help_icon(form, field_help(field.name)).grid(row=i, column=1, padx=(5, 16))
-            start = "" if field.default is field.empty else str(field.default)
-            if field.annotation in (bool, "bool"):
-                value = tk.StringVar(form, start.lower() or "false")
-                widget = ttk.Checkbutton(form, text="Yes", variable=value, onvalue="true", offvalue="false",
-                                         style="Form.TCheckbutton")
-            elif field.name in CHOICES:
-                value = tk.StringVar(form, start or CHOICES[field.name][0])
-                widget = ttk.Combobox(form, textvariable=value, values=CHOICES[field.name], state="readonly",
-                                      font=(FONT, 13), width=18)
-            else:
-                value = tk.StringVar(form, start)
-                widget = ttk.Entry(form, textvariable=value, show="•" if secret(field) else "", font=(FONT, 13),
-                                   width=18 if field.annotation in (int, "int") else 60)
-            widget.grid(row=i, column=2, sticky="w" if name != "login" else "ew", pady=4)
-            widget.bind("<Return>", lambda e: run_form())
-            entries[field.name] = value
-            if i == 1:
-                first_field = widget
-        caption = ("Show again" if name in OPEN_AT_ONCE | OPEN_AT_ONCE_ADMIN
-                   else f"Open {command_title(name)}" if has_screen else command_title(name))
-        press = (lambda: open_service(name)) if has_screen else run_form
-        action_button = ttk.Button(form, text=caption, style="Action.TButton", command=press)
-        action_button.bind("<Return>", lambda e: press())
-        action_button.grid(
-            row=len(entries) + 1, column=2 if entries else 0, columnspan=3, sticky="w", pady=(10, 4))
-        if name != "login":
-            nav.selection_set(name)
-            nav.focus(name)
-            nav.see(name)
-            at_once = name in OPEN_AT_ONCE or (name in OPEN_AT_ONCE_ADMIN and console.role == "admin")
-            result_view.clear("" if at_once or has_screen else "The result will appear here.")
-            if at_once:
-                run_form()
-        if focus:
-            focus_form()
+    def _open(self, item, move):
+        if not item.data(0, KEY).startswith("group:"):
+            self.opened.emit(item.data(0, KEY), move)
 
-    def focus_form():
-        (first_field or action_button).focus_set()
-
-    def show_terminal():
-        """The terminal has its own app. The sign-in page can also open it."""
-        login_page = console.session_id is None and not terminal_visible.get()
-        if view != "terminal":
-            path.pack_configure(pady=(40 if login_page else 0, 0))
-        if terminal_visible.get():
-            terminal.pack(fill="both", expand=True, pady=(10, 0))
-            toggle.configure(text="Hide terminal")
+    def _press(self, item):
+        if item.data(0, KEY).startswith("group:"):
+            item.setExpanded(not item.isExpanded())
         else:
-            terminal.pack_forget()
-            toggle.configure(text="Open terminal")
+            self._open(item, True)
 
-    def open_app(app, focus=True):
-        nonlocal view
-        view = app
-        hide_tip(root)
-        launcher.place_forget()
-        workspace.place_forget()
-        for screen in screens.values():
-            screen.pack_forget()
-        if app == "desktop":
-            launcher.place(relx=.5, rely=.47, anchor="center")
-            return
-        if app in console.apps:
-            if app not in screens:
-                screens[app] = console.apps[app][2](workspace)
-                screens[app].bind("<<PageChanged>>", lambda e: mark_page())
-            main.pack_forget()
-            workspace.place(relx=.5, rely=.5, relwidth=.97, relheight=.96, anchor="center")
-            screens[app].pack(side="right", fill="both", expand=True)
-            fit_menu()
-            mark_page()
-            return
-        main.pack(fill="both", expand=True)
-        workspace.place(relx=.5, rely=.5, relwidth=.94, relheight=.92, anchor="center")
-        if app == "terminal":
-            rail.pack_forget()
-            for widget in (path, form, controls, demo_hint, result_view):
-                widget.pack_forget()
-            headline.configure(text="Terminal")
-            terminal_visible.set(True)
-            show_terminal()
-            line.focus_set()
+    def leaveEvent(self, event):
+        self._hover("")
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and self.currentItem():
+            self._press(self.currentItem())
         else:
-            rail.pack(side="left", fill="y", before=main)
-            path.pack(anchor="w", before=headline)
-            form.pack(fill="x", after=headline)
-            if app == "services":
-                controls.pack_forget()
-                result_view.pack(fill="both", expand=True, after=form, pady=(14, 0))
-            else:
-                result_view.pack_forget()
-                controls.pack(fill="x", after=form, pady=(14, 0))
-            refresh_form(app == "services", focus)
+            super().keyPressEvent(event)
 
-    def fit_menu(event=None):
-        """Keep the menu beside an app, unless the window is too narrow for both."""
-        if view in screens:
-            if workspace.winfo_width() >= 1160 or workspace.winfo_width() == 1:
-                rail.pack(side="left", fill="y", before=screens[view])
-            else:
-                rail.pack_forget()
 
-    def mark_page():
-        """Highlight the open page of an app in the menu."""
-        page = getattr(screens.get(view), "command", None)
-        if page and nav.exists(page) and nav.selection() != (page,):
-            nav.selection_set(page)
-            nav.focus(page)
-            nav.see(page)
+class CommandLine(QLineEdit):
+    """The terminal's input. The up and down arrows bring back earlier commands."""
 
-    workspace.bind("<Configure>", fit_menu)
+    def __init__(self):
+        super().__init__()
+        self.earlier, self.place = [], 0
 
-    def refresh_form(signed_in, focus=True):
-        demo_hint.pack_forget()
-        if not signed_in and title.endswith("(demo)"):
-            demo_hint.pack(before=controls, anchor="w", pady=(10, 0))
-        terminal_visible.set(False)
-        show_terminal()
-        select(active if signed_in and active in console.available_commands() else
-               "whoami" if signed_in else "login", focus)
+    def remember(self, text):
+        self.earlier.append(text)
+        self.place = len(self.earlier)
 
-    def show_status(working=False):
-        status.configure(text=account + ("   ·   Working…" if working else ""))
+    def keyPressEvent(self, event):
+        step = {Qt.Key.Key_Up: -1, Qt.Key.Key_Down: 1}.get(event.key())
+        if step is None:
+            super().keyPressEvent(event)
+        elif self.earlier:
+            self.place = max(0, min(self.place + step, len(self.earlier)))
+            self.setText(self.earlier[self.place] if self.place < len(self.earlier) else "")
 
-    def refresh_session():
-        nonlocal account
-        signed_in = console.session_id is not None
-        rail.configure(width=264 if signed_in else 256)
-        wave.configure(height=92 if signed_in else 240)
-        user = f"{console.username} · {console.role}" if console.role else console.username
-        account = f"●  {user}" if signed_in else "○  Signed out"
-        show_status()
-        while screens:
-            screens.popitem()[1].destroy()
-        nav.delete(*nav.get_children())
+
+class Window(QWidget):
+    _done = Signal(object, object)          # (what to do with a result, the result), from the thread of the services
+
+    def __init__(self, console, title):
+        super().__init__()
+        self.console, self.demo = console, title.endswith("(demo)")
+        self.setObjectName("page")
+        self.setWindowTitle(title)
+        self.setMinimumSize(900, 560)
+        self.jobs = ThreadPoolExecutor(max_workers=1)   # services run here, one at a time and in order
+        self.pending = 0
+        self.active = "login"           # the service of the open form
+        self.view = "login"             # the open page
+        self.form_id = 0                # changes with every form, so that a late result is not shown on another one
+        self.waiting = None             # the form_id of the form that is running now
+        self.entries, self.screens = {}, {}
+        self.first_field = self.action_button = self.today = None
+        self._done.connect(self._finish)
+
+        self.outer = QStackedWidget()
+        columns(self, 0, 0).addWidget(self.outer)
+        self.outer.addWidget(self._build_sign_in())
+        shell = QWidget()
+        beside = columns(shell, 0, 0)
+        self.side = self._build_side()
+        beside.addWidget(self.side)
+        self.pages = QStackedWidget()
+        self.pages.setObjectName("pages")
+        beside.addWidget(self.pages, 1)
+        self.outer.addWidget(shell)
+        self.home = QScrollArea()
+        self.home.setWidgetResizable(True)
+        self.service = self._build_service()
+        self.terminal = self._build_terminal()
+        for page in (self.home, self.service, self.terminal):
+            self.pages.addWidget(page)
+
+        for keys, action in (("F11", self.toggle_fullscreen), ("Esc", self.showNormalAgain),
+                             (QKeySequence.StandardKey.Find, self.search.setFocus)):
+            QShortcut(QKeySequence(keys), self, activated=action)
+        self.clock = QTimer(self, interval=5000)
+        self.clock.timeout.connect(self._tick)
+        self.clock.start()
+        self.refresh_session()
+
+    # -------------------------------------------------------------- layout ---
+    def _build_sign_in(self):
+        page = SignInPage()
+        layout = rows(page)
+        box = card()
+        box.setFixedWidth(380)
+        inside = rows(box, 30, 8)
+        inside.addWidget(label("Team OS", 26, bold=True))
+        inside.addWidget(label("Sign in to your account.", 14, MUTED))
+        inside.addSpacing(8)
+        self.username, self.password = QLineEdit(), QLineEdit()
+        self.password.setEchoMode(QLineEdit.EchoMode.Password)
+        for name, field in (("Username", self.username), ("Password", self.password)):
+            inside.addWidget(label(name, 13, bold=True))
+            field.setAccessibleName(name)
+            inside.addWidget(field)
+            inside.addSpacing(4)
+        self.username.returnPressed.connect(self.password.setFocus)
+        self.password.returnPressed.connect(self.sign_in)
+        self.problem = label("", 13, RED, wrap=True)
+        self.problem.hide()
+        inside.addWidget(self.problem)
+        self.sign_in_button = button("Sign in", self.sign_in, "primary")
+        inside.addWidget(self.sign_in_button)
+        if self.demo:
+            inside.addWidget(label("Demo account:  admin  /  demo", 12, MUTED))
+        inside.addWidget(button("Use the terminal instead", lambda: self.open_page("terminal"), "link"),
+                         alignment=Qt.AlignmentFlag.AlignHCenter)
+        layout.addStretch(2)
+        layout.addWidget(box, alignment=Qt.AlignmentFlag.AlignHCenter)
+        layout.addStretch(3)
+        return page
+
+    def _build_side(self):
+        side = QWidget()
+        side.setObjectName("side")
+        side.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+        side.setFixedWidth(248)
+        layout = rows(side, 12, 10)
+        name = label("Team OS", 18, bold=True)
+        name.setContentsMargins(8, 6, 0, 0)
+        layout.addWidget(name)
+        if self.demo:
+            demo = label("Demo environment", 12, MUTED)
+            demo.setContentsMargins(8, 0, 0, 0)
+            layout.addWidget(demo)
+        self.search = QLineEdit()
+        self.search.setObjectName("search")
+        self.search.setPlaceholderText("Search services")
+        self.search.setAccessibleName("Search services")
+        self.search.setClearButtonEnabled(True)
+        self.search.addAction(theme.icon("search", MUTED), QLineEdit.ActionPosition.LeadingPosition)
+        layout.addWidget(self.search)
+        self.menu = Menu()
+        self.nothing = label("No service matches.", 13, MUTED)
+        self.nothing.setContentsMargins(8, 0, 0, 0)
+        self.nothing.hide()
+        layout.addWidget(self.nothing)
+        layout.addWidget(self.menu, 1)
+        self.search.textChanged.connect(self._search)
+        self.search.returnPressed.connect(self._open_match)
+        self.menu.opened.connect(self.open_page)
+        account = columns(gap=8)
+        words = rows(gap=0)
+        self.account_name, self.account_role = label("", 13, bold=True), label("", 12, MUTED)
+        words.addWidget(self.account_name)
+        words.addWidget(self.account_role)
+        account.addSpacing(8)
+        account.addLayout(words, 1)
+        account.addWidget(button("Sign out", self.sign_out))
+        layout.addLayout(account)
+        return side
+
+    def _build_service(self):
+        page = QWidget()
+        page.setObjectName("page")
+        layout = rows(page, 28, 0)
+        self.headline, self.about = label("", 24, bold=True), label("", 14, MUTED, wrap=True)
+        layout.addWidget(self.headline)
+        layout.addSpacing(4)
+        layout.addWidget(self.about)
+        layout.addSpacing(16)
+        self.form_place = rows()
+        layout.addLayout(self.form_place)
+        layout.addSpacing(18)
+        self.result_view = ResultView()
+        layout.addWidget(self.result_view, 1)
+        layout.addSpacing(10)
+        self.hint = label("", 12, MUTED)
+        self.hint.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        layout.addWidget(self.hint)
+        return page
+
+    def _build_terminal(self):
+        page = QWidget()
+        page.setObjectName("page")
+        layout = rows(page, 28, 10)
+        self.back = button("Back to sign in", lambda: self.open_page("login"), "link")
+        layout.addWidget(self.back, alignment=Qt.AlignmentFlag.AlignLeft)
+        layout.addWidget(label("Terminal", 24, bold=True))
+        layout.addWidget(label("Type help to list every command, or help and a command to have it explained.", 14, MUTED))
+        box = card("night")
+        inside = rows(box, 14, 10)
+        self.output = QTextEdit()
+        self.output.setObjectName("text")
+        self.output.setReadOnly(True)
+        self.output.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.output.setAccessibleName("Terminal output")
+        inside.addWidget(self.output, 1)
+        field = card("nightfield")
+        beside = columns(field, 0, 10)
+        beside.setContentsMargins(12, 3, 5, 3)
+        beside.addWidget(label("❯", 16, LILAC, True))
+        self.line = CommandLine()
+        self.line.setObjectName("command")
+        self.line.setFont(theme.font(14, mono=True))
+        self.line.setPlaceholderText("Type a command")
+        self.line.setAccessibleName("Command")
+        self.line.returnPressed.connect(self.submit)
+        beside.addWidget(self.line, 1)
+        beside.addWidget(button("Run", self.submit, "primary"))
+        Watch(self.line, field)
+        inside.addWidget(field)
+        layout.addWidget(box, 1)
+        return page
+
+    def _build_home(self):
+        page = QWidget()
+        page.setObjectName("page")
+        layout = rows(page, 28, 12)
+        layout.addWidget(label(f"Welcome, {self.console.username}", 26, bold=True))
+        self.today = label("", 14, MUTED)
+        layout.addWidget(self.today)
+        layout.addSpacing(8)
+        apps = [("terminal", "Terminal", "Control everything with commands", "#3a3450",
+                 lambda: self.open_page("terminal"))]
+        apps += [(icon, name, "Open this app", color, lambda n=name: self.open_page(n))
+                 for name, (icon, color, build) in self.console.apps.items()]
+        services = [(theme.GROUP_ICONS.get(group, "apps"), group, ", ".join(map(self.console.title, names)), ACCENT,
+                     lambda first=names[0]: self.open_page(first)) for group, names in self.groups()]
+        grid = QGridLayout()
+        grid.setSpacing(12)
+        for heading, tiles in (("Tools", apps), ("Services", services)):
+            title = label(heading, 15, bold=True)
+            title.setContentsMargins(0, 8, 0, 0)
+            top = grid.rowCount()
+            grid.addWidget(title, top, 0, 1, 3)
+            for i, tile in enumerate(tiles):
+                grid.addWidget(Tile(*tile), top + 1 + i // 3, i % 3)
+        for i in range(3):
+            grid.setColumnStretch(i, 1)
+        layout.addLayout(grid)
+        layout.addStretch()
+        self.home.setWidget(page)
+        self._tick()
+
+    def groups(self):
+        """The services with a form. Those of an app are in the app, and signing out has its own button."""
+        return self.console.grouped(name for name in self.console.available_commands()
+                                    if name not in self.console.app_commands and name != "logout")
+
+    # ------------------------------------------------------------- session ---
+    def refresh_session(self):
+        console, signed_in = self.console, self.console.session_id is not None
+        self.close_screens()
+        self.problem.hide()
+        self.password.clear()
+        self.output.clear()
+        self.line.clear()
+        self.line.earlier.clear()
+        self.line.place = 0
+        self.menu.blockSignals(True)
+        self.search.clear()
+        self.menu.clear()
+        self.menu.active = ""
         if signed_in:
-            for group, names in grouped(console.available_commands()):
-                parent = nav.insert("", "end", iid=f"group:{group}", text=group, open=True, tags="group")
+            self.menu.add("Home", "home", "home")
+            self.menu.add("Terminal", "terminal", "terminal", words="command line")
+            for name, (icon, color, build) in console.apps.items():
+                self.menu.add(name, name, icon, words=" ".join(
+                    f"{c} {console.title(c)}" for c, app in console.app_commands.items() if app == name))
+            for group, names in self.groups():
+                parent = self.menu.add(group, f"group:{group}", theme.GROUP_ICONS.get(group, "apps"))
                 for name in names:
-                    nav.insert(parent, "end", iid=name, text=command_title(name))
-            catalog.pack(fill="both", expand=True)
+                    self.menu.add(console.title(name), name, parent=parent, words=name)
+            self.account_name.setText(console.username)
+            self._build_home()
+        self.menu.blockSignals(False)
+        self._show_status()
+        self.active = "login"
+        self.open_page("home" if signed_in else "login")
+
+    def close_screens(self):
+        while self.screens:
+            screen = self.screens.popitem()[1]
+            area = screen.parentWidget().parentWidget()
+            screen.close()                              # so that it can stop its work
+            self.pages.removeWidget(area)
+            area.deleteLater()
+
+    def sign_in(self):
+        name, password = self.username.text().strip(), self.password.text()
+        if not self.sign_in_button.isEnabled():
+            return
+        if not name or not password:
+            self._sign_in_failed("Please fill in your username and password.")
+            return
+        self.password.clear()
+        self.sign_in_button.setEnabled(False)
+        self.problem.hide()
+        self.run("login", lambda: self.console.invoke("login", {"username": name, "password": password}))
+
+    def _sign_in_failed(self, text):
+        self.problem.setText(text)
+        self.problem.show()
+        (self.password if self.username.text().strip() else self.username).setFocus()
+
+    def sign_out(self):
+        self.run("logout", lambda: self.console.invoke("logout", {}))
+
+    def _show_status(self, working=False):
+        self.account_role.setText("Working…" if working else (self.console.role or "").capitalize())
+
+    def _tick(self):
+        if self.today is not None:                      # there is a home page
+            self.today.setText(strftime("%A %d %B, %H:%M"))
+
+    # --------------------------------------------------------------- pages ---
+    def open_page(self, page, move=True):
+        """Show a page. ``move`` also gives it the keyboard."""
+        signed_in = self.console.session_id is not None
+        if page in self.console.app_commands:
+            page = self.console.app_commands[page]
+        if page == self.view and page != "login":
+            if move:
+                self._focus_page()
+            return
+        self.view = page
+        self.menu.mark(page)
+        if page == "login":
+            self.outer.setCurrentIndex(0)
+            (self.password if self.username.text() else self.username).setFocus()
+            return
+        self.outer.setCurrentIndex(1)
+        self.side.setVisible(signed_in)
+        self.back.setVisible(not signed_in)
+        if page == "home":
+            self.pages.setCurrentWidget(self.home)
+            self._tick()
+        elif page == "terminal":
+            self.pages.setCurrentWidget(self.terminal)
+        elif page in self.console.apps:
+            if page not in self.screens:
+                self.screens[page] = self.console.apps[page][2](None)
+                area = QScrollArea()                    # for a window that is smaller than the screen
+                area.setWidgetResizable(True)
+                area.setWidget(self.screens[page])
+                self.pages.addWidget(area)
+            self.pages.setCurrentWidget(self.screens[page].parentWidget().parentWidget())
         else:
-            catalog.pack_forget()
-        for child in dock.winfo_children():
-            child.configure(state="normal" if signed_in else "disabled")
-        open_app("desktop" if signed_in else "login")
+            self._show_form(page)
+            self.pages.setCurrentWidget(self.service)
+        if move:
+            self._focus_page()
 
-    def write_terminal(name, text, failed=False):
-        """Add a command and its result, with colors for headings and problems."""
-        output.configure(state="normal")
-        output.insert("end", f"❯ {name}\n", "command")
-        lines = text.split("\n")
-        for i, row in enumerate(lines):
-            under = lines[i + 1] if i + 1 < len(lines) else ""
-            tag = ("error" if failed or re.match(r"!\s+\d|RESULT: PROBLEM", row)
-                   else "wait" if re.match(r"~\s+\d", row)
-                   else "good" if re.match(r"\+\s+\d|RESULT: OK", row)
-                   else "rule" if re.fullmatch(r"[- ]*-[- ]*", row)
-                   else "heading" if re.fullmatch(r"-[- ]*", under) or (len(row) > 3 and row.isupper())
-                   else "text")
-            output.insert("end", row + "\n", tag)
-        output.see("end")
-        output.configure(state="disabled")
+    def _focus_page(self):
+        if self.view == "terminal":
+            self.line.setFocus()
+        elif self.view == "home":
+            self.menu.setFocus()
+        elif self.view in self.screens:
+            self.screens[self.view].setFocus()
+            self.screens[self.view].focusNextChild()
+        else:
+            (self.first_field or self.action_button).setFocus()
 
-    def poll():
-        """Collect finished services. Only this thread may touch the window."""
-        nonlocal polling
-        polling = False
-        try:
-            while pending and pending[0][0].done():
-                job, finish = pending.pop(0)
-                finish(*job.result())
-        finally:
-            start_polling()
+    def _search(self, text):
+        self.menu.search(text)
+        self.nothing.setVisible(bool(text.split()) and all(item.isHidden() for item in self.menu.items()
+                                                           if item.parent() is None))
 
-    def start_polling():
-        nonlocal polling
-        if pending and not polling:
-            polling = True
-            root.after(30, poll)
+    def _open_match(self):
+        match = self.menu.search(self.search.text())
+        if match is not None:
+            page = match.data(0, KEY)
+            self.search.clear()
+            self.open_page(page)
 
-    def run(name, action, form_used=None):
+    def _field(self, name, field):
+        """The control for one setting: (widget, how to read it, whether it is short)."""
+        start = "" if field.default is field.empty else str(field.default)
+        choices = self.console.choices(name, field.name)
+        if field.annotation in (bool, "bool"):
+            widget = Switch("Yes", start.lower() == "true")
+            return widget, lambda: "true" if widget.isChecked() else "false", True
+        if choices:
+            widget = Choice(choices)
+            widget.setCurrentText(start or str(choices[0]))
+            return widget, widget.currentText, True
+        if field.name == "text":
+            widget = QPlainTextEdit(start)
+            widget.setObjectName("field")
+            widget.setTabChangesFocus(True)
+            widget.setCursorWidth(2)
+            widget.setFixedHeight(110)
+            return widget, widget.toPlainText, False
+        widget = QLineEdit(start)
+        example = re.search(r"Example: (\S+?)\.?$", field_help(field.name))
+        if example:
+            widget.setPlaceholderText(f"For example {example[1]}")
+        if secret(field):
+            widget.setEchoMode(QLineEdit.EchoMode.Password)
+        widget.returnPressed.connect(self.run_form)
+        return widget, widget.text, field.annotation in (int, "int", float, "float")
+
+    def _show_form(self, name):
+        self.active = name
+        self.form_id += 1
+        self.entries, self.first_field = {}, None
+        console = self.console
+        self.headline.setText(console.title(name))
+        self.about.setText(console.about(name))
+        self.hint.setText(f"In the terminal, type:  {console.usage(name)}")
+        empty(self.form_place)
+        form = QWidget()
+        self.form = rows(form)
+        short_row = None
+        for field in console.commands[name].fields:
+            widget, read, short = self._field(name, field)
+            widget.setAccessibleName(field_label(field.name))
+            box = QWidget()
+            box.setFixedWidth(170) if short else box.setMaximumWidth(620)
+            inside = rows(box, 0, 4)
+            caption = columns(gap=4)
+            caption.addWidget(label(field_label(field.name), 13, bold=True))
+            if field_help(field.name):
+                caption.addWidget(HelpIcon(field_help(field.name)))
+            caption.addStretch()
+            inside.addLayout(caption)
+            inside.addWidget(widget)
+            if short:                                   # short settings share a row
+                if short_row is None or short_row.count() == 4:
+                    short_row = columns(gap=16)
+                    self.form.addLayout(short_row)
+                short_row.addWidget(box, 0, Qt.AlignmentFlag.AlignTop)
+            else:
+                short_row = None
+                self.form.addWidget(box)
+            self.entries[field.name] = (widget, read)
+            self.first_field = self.first_field or widget
+        for i in range(self.form.count()):
+            if self.form.itemAt(i).layout():
+                self.form.itemAt(i).layout().addStretch()
+        listed = name in OPEN_AT_ONCE | OPEN_AT_ONCE_ADMIN
+        self.action_button = button("Refresh" if listed else console.title(name), self.run_form, "primary")
+        self.form.addSpacing(6)
+        self.form.addWidget(self.action_button, alignment=Qt.AlignmentFlag.AlignLeft)
+        self.form_place.addWidget(form)
+        form.show()                                     # now, so that it can get the keyboard
+        at_once = name in OPEN_AT_ONCE or (name in OPEN_AT_ONCE_ADMIN and console.role == "admin")
+        self.result_view.clear("" if at_once else "The result will appear here.")
+        if at_once:
+            self.run_form()
+
+    # ------------------------------------------------------------ services ---
+    def run(self, name, action, form_used=None):
         """Run a service on another thread, so that the window keeps responding."""
+        console = self.console
 
         def work():
             before = console.session_id
@@ -351,231 +665,151 @@ def open_window(console, title):
             try:
                 text, error = action(), None
             except Exception as exc:
-                text, error = "", str(exc)
-            return text, error, console.result, before != console.session_id
-
-        def on_page():
-            return view == "services" and form_used in (None, form_id)
-
-        def finish(text, error, result, new_session):
-            nonlocal waiting
-            show_status()
-            if waiting is not None and waiting == form_used:
-                waiting = None
-                if form_used == form_id:
-                    action_button.state(["!disabled"])
-            if error is not None:
-                if on_page():
-                    result_view.error(error)
-                elif view == "login" and not terminal_visible.get():
-                    messagebox.showerror("Could not sign in", error, parent=root)
-                else:
-                    write_terminal(name, error, failed=True)
-                return
-            if new_session:
-                output.configure(state="normal")
-                output.delete("1.0", "end")
-                line.delete(0, "end")
-                refresh_session()
-            write_terminal(name, text)
-            if on_page() and console.session_id is not None:
-                result_view.show(result, message=name not in READ_ONLY)
+                text, error = "", str(exc) or type(exc).__name__
+            self._done.emit((name, form_used, job), (text, error, console.result, before != console.session_id))
 
         def show_busy():
-            if not job.done():
-                show_status(working=True)
-                if on_page():
-                    result_view.busy("Working… If you leave this page, the result will be in the Terminal.")
+            if job["running"]:
+                self._show_status(working=True)
+                if self._on_page(form_used):
+                    job["focus"] = self.action_button.hasFocus()
+                    self.action_button.setEnabled(False)
+                    self.result_view.busy("Working… If you leave this page, the result will be in the Terminal.")
 
-        job = jobs.submit(work)
-        pending.append((job, finish))
-        root.after(BUSY_AFTER, show_busy)
-        start_polling()
+        job = {"running": True, "focus": False}
+        self.pending += 1
+        self.jobs.submit(work)
+        QTimer.singleShot(BUSY_AFTER, self, show_busy)
 
-    def run_form():
-        nonlocal waiting
-        if waiting == form_id:                          # it is already running
+    def _on_page(self, form_used):
+        return form_used is not None and form_used == self.form_id and self.view == self.active
+
+    def _finish(self, call, outcome):
+        (name, form_used, job), (text, error, result, new_session) = call, outcome
+        job["running"] = False
+        self.pending -= 1
+        self._show_status()
+        self.sign_in_button.setEnabled(True)
+        if self.waiting is not None and self.waiting == form_used:
+            self.waiting = None
+            if form_used == self.form_id:
+                self.action_button.setEnabled(True)
+                if job["focus"]:
+                    self.action_button.setFocus()
+        if new_session:
+            self.refresh_session()
+        if self.view == "login" and error is not None:
+            self._sign_in_failed(error)
             return
-        name = active
-        fields = console.commands[name].fields
-        values = {key: value.get() for key, value in entries.items()}
-        for field in fields:
-            if secret(field):
-                entries[field.name].set("")
+        self.write_terminal(name, text if error is None else error, failed=error is not None)
+        if self._on_page(form_used):
+            if error is not None:
+                self.result_view.error(error)
+            else:
+                self.result_view.show_result(result, message=name not in READ_ONLY)
+
+    def run_form(self):
+        if self.waiting == self.form_id:                # it is already running
+            return
+        name = self.active
+        fields = self.console.commands[name].fields
+        values = {key: read() for key, (widget, read) in self.entries.items()}
         # Only the text of a file may be left empty.
         missing = next((field for field in fields if field.default is field.empty and field.name != "text"
                         and not values[field.name].strip()), None)
-        if missing is None and name in CONFIRM:
-            question, effect = CONFIRM[name]
-            if not messagebox.askokcancel(command_title(name), question.format(**values), detail=effect,
-                                          icon="warning", default="cancel", parent=root):
-                return
-
-        def action():
-            if missing is not None:
-                raise ValueError(f"Please fill in: {field_label(missing.name)}")
-            return console.invoke(name, values)
-
-        waiting = form_id
-        action_button.state(["disabled"])
-        run(name, action, form_id)
-
-    def open_service(name, focus=True):
-        """Open a service from the menu, in its own app if it has one."""
-        nonlocal active
-        if name in console.app_commands:
-            app = console.app_commands[name]
-            if view != app:
-                open_app(app)
-            if getattr(screens[app], "command", None) != name and hasattr(screens[app], "open_command"):
-                screens[app].open_command(name)
-            if focus:
-                root.update_idletasks()
-                screens[app].tk_focusNext().focus_set()
-        elif view in screens:                           # leave the app for a normal service
-            active = name
-            open_app("services", focus)
-        elif name != active:
-            select(name, focus)
-        elif focus:
-            focus_form()
-
-    def choose(event):
-        """Show the chosen service. With the arrow keys, the keyboard stays in the menu."""
-        selected = nav.selection()
-        if console.session_id is None or not selected:
+        if missing is not None:
+            self.result_view.error(f"Please fill in: {field_label(missing.name)}")
+            self.entries[missing.name][0].setFocus()
             return
-        name = selected[0]
-        if name.startswith("group:"):
-            if clicked:
-                if "indicator" not in clicked:          # Tk opens and closes it for the small arrow
-                    nav.item(name, open=not nav.item(name, "open"))
-                if view in screens:
-                    mark_page()
-                else:
-                    nav.selection_set(active)
-        elif name == active and view not in screens:    # selected by the program
+        asked = self.console.confirmation(name, values)
+        if asked and not confirm(self, *asked, self.console.title(name)):
             return
-        elif clicked or view in screens or name not in console.app_commands:
-            open_service(name, focus=bool(clicked) and name not in console.app_commands)
+        for field in fields:
+            if secret(field):
+                self.entries[field.name][0].clear()
+        self.waiting = self.form_id
+        self.run(name, lambda: self.console.invoke(name, values), self.form_id)
+
+    # ------------------------------------------------------------ terminal ---
+    def write_terminal(self, name, text, failed=False):
+        """Add a command and its result, with colors for headings and problems."""
+        cursor = self.output.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+
+        def add(words, color, bold=False):
+            look = QTextCharFormat()
+            look.setFont(theme.font(13, bold, mono=True))
+            look.setForeground(QColor(color))
+            cursor.insertText(words + "\n", look)
+
+        add(("" if self.output.document().isEmpty() else "\n") + f"❯ {name}", LILAC, True)
+        lines = text.split("\n")
+        for i, row in enumerate(lines):
+            under = lines[i + 1] if i + 1 < len(lines) else ""
+            if failed or re.match(r"!\s+\d|RESULT: PROBLEM", row):
+                add(row, "#ff9d94")
+            elif re.match(r"~\s+\d", row):
+                add(row, "#ffc46b")
+            elif re.match(r"\+\s+\d|RESULT: OK", row):
+                add(row, "#7fdcab")
+            elif re.fullmatch(r"[- ]*-[- ]*", row):
+                add(row, "#65517c")
+            elif re.fullmatch(r"-[- ]*", under) or (len(row) > 3 and row.isupper()):
+                add(row, "#ffffff", True)
+            else:
+                add(row, "#dcd5e6")
+        bar = self.output.verticalScrollBar()
+        bar.setValue(bar.maximum())
+
+    def submit(self):
+        if self.pending:                                # keep the text until the last command is done
+            return
+        command = self.line.text().strip()
+        self.line.clear()
+        if not command:
+            return
+        self.line.remember(command)
+        # Display only a recognized command name; arguments can contain private data.
+        name = command.split()[0]
+        name = name if name in self.console.commands or name == "help" else "Command"
+        try:
+            action = self.console.prepare(command, self._ask_password)      # passwords are asked for here
+        except Exception as exc:
+            self.write_terminal(name, str(exc), failed=True)
         else:
-            select(name, focus=False)                   # Enter opens the app
+            self.run(name, action)
+        self.line.setFocus()
 
-    def press_enter(event):
-        nonlocal clicked
-        clicked = ""
-        name = nav.focus()
-        if name and not name.startswith("group:"):      # Tk opens and closes groups
-            open_service(name)
-            return "break"
-
-    def note_click(event):
-        nonlocal clicked
-        clicked = str(nav.identify_element(event.x, event.y)) or "row"
-
-    def note_key(event):
-        nonlocal clicked
-        clicked = ""
-
-    nav.bind("<Button-1>", note_click)
-    nav.bind("<KeyPress>", note_key)
-    nav.bind("<Return>", press_enter)
-    nav.bind("<<TreeviewSelect>>", choose)
-    demo_hint = label(main, "Demo login   ·   admin  /  demo", 10, PLUM)
-    controls = tk.Frame(main, bg=PAPER)
-    controls.pack(fill="x", pady=(14, 0))
-    tk.Frame(controls, bg="#d8d2dd", height=1).pack(fill="x", pady=(0, 8))
-    toggle = ttk.Checkbutton(controls, variable=terminal_visible, command=show_terminal)
-    toggle.pack(anchor="w")
-    result_view = ResultView(main)
-    terminal = tk.Frame(main, bg="#1d1929", padx=16, pady=12)
-    label(terminal, "Type a command and press Enter.   help  lists them all.   help ls  explains one.",
-          13, LILAC).pack(anchor="w")
-    input_row = tk.Frame(terminal, bg="#383143", padx=12, pady=8)
-    input_row.pack(side="bottom", fill="x", pady=(10, 0))
-    label(input_row, "❯", 16, LILAC, True).pack(side="left")
-    line = tk.Entry(input_row, font=(MONO, 15), bg=input_row["bg"], fg="white", highlightthickness=0,
-                    insertbackground="white", relief="flat", width=8)
-    line.pack(side="left", fill="x", expand=True, padx=10)
-    style.configure("Dark.Vertical.TScrollbar", background="#4a4159", troughcolor=terminal["bg"],
-                    bordercolor=terminal["bg"], arrowcolor=LILAC, lightcolor="#4a4159", darkcolor="#4a4159")
-    style.map("Dark.Vertical.TScrollbar", background=[("active", "#65517c"), ("disabled", terminal["bg"])])
-    paper = tk.Frame(terminal, bg=terminal["bg"])
-    paper.pack(fill="both", expand=True, pady=(8, 0))
-    output = tk.Text(paper, state="disabled", height=3, width=1, wrap="word", bg=terminal["bg"], fg="#f2edf6",
-                     font=(MONO, 14), relief="flat", takefocus=False, highlightthickness=0,
-                     selectbackground="#65517c", spacing1=2, spacing3=2)
-    output_bar = ttk.Scrollbar(paper, command=output.yview, style="Dark.Vertical.TScrollbar")
-    output.configure(yscrollcommand=output_bar.set)
-    output_bar.pack(side="right", fill="y")
-    output.pack(fill="both", expand=True)
-    output.tag_configure("command", foreground=LILAC, font=(MONO, 15, "bold"), spacing1=20, spacing3=6)
-    output.tag_configure("heading", foreground="#ffffff", font=(MONO, 14, "bold"))
-    for tag, color in (("text", "#dcd5e6"), ("rule", "#65517c"), ("error", "#ff9d94"),
-                       ("wait", "#ffc46b"), ("good", "#7fdcab")):
-        output.tag_configure(tag, foreground=color)
-
-    def prompt(field):
-        value = simpledialog.askstring("Password", field_label(field), show="*", parent=root)
+    def _ask_password(self, field):
+        value = ask_password(self, field_label(field))
         if value is None:
             raise ValueError("Command cancelled.")
         return value
 
-    def submit(event=None):
-        if pending:                                     # keep the text until the last command is done
-            return
-        command = line.get().strip()
-        line.delete(0, "end")
-        if command:
-            # Display only a recognized command name; arguments can contain private data.
-            name = command.split()[0]
-            name = name if name in console.commands or name == "help" else "Command"
-            try:
-                action = console.prepare(command, prompt)   # passwords are asked for here
-            except Exception as exc:
-                write_terminal(name, str(exc), failed=True)
-            else:
-                run(name, action)
+    # -------------------------------------------------------------- window ---
+    def toggle_fullscreen(self):
+        self.showNormal() if self.isFullScreen() else self.showFullScreen()
 
-    ttk.Button(input_row, text="Execute", command=submit, style="Action.TButton").pack(side="right")
-    line.bind("<Return>", submit)
-    dock = tk.Frame(root, bg=NIGHT, pady=6)
-    dock.pack(side="bottom", fill="x", before=desk)
-    launcher = tk.Frame(desk, bg=NIGHT, padx=28, pady=22)
-    label(launcher, "Desktop", 25, "white", True).pack(anchor="w", pady=(0, 14))
-    tiles = tk.Frame(launcher, bg=NIGHT)
-    tiles.pack()
-    for app, caption, icon, color in (
-        ("terminal", "Terminal", ">_", "#413c68"),
-        ("services", "System services", "≡", "#34565b"),
-        *((name, name, icon, color) for name, (icon, color, build) in console.apps.items()),
-    ):
-        # ttk, because macOS ignores the background color of tk.Button.
-        look = f"{app}.Tile.TButton"
-        style.configure(look, background=color, foreground="white", borderwidth=0, anchor="center",
-                        justify="center", font=(FONT, 16, "bold"), padding=(12, 20), width=16)
-        style.map(look, background=[("pressed", PLUM), ("active", "#7a5fc7")],
-                  foreground=[("disabled", "white")])
-        ttk.Button(tiles, text=f"{icon}\n{caption}", style=look, cursor="hand2",
-                   command=lambda a=app: open_app(a)).pack(side="left", padx=6)
+    def showNormalAgain(self):
+        if self.isFullScreen():
+            self.showNormal()
 
-    def sign_out():
-        run("logout", lambda: console.invoke("logout", {}))
+    def closeEvent(self, event):
+        self.clock.stop()
+        self.close_screens()
+        self.jobs.shutdown(cancel_futures=True)         # let a running service end before the session does
+        event.accept()
 
-    for caption, action in (("Desktop", lambda: open_app("desktop")),
-                            ("Terminal", lambda: open_app("terminal")),
-                            ("System services", lambda: open_app("services")),
-                            *((name, lambda a=name: open_app(a)) for name in console.apps),
-                            ("Sign out", sign_out)):
-        ttk.Button(dock, text=caption, command=action).pack(side="left", padx=(8, 0))
-    def cancel_timers(event):
-        if event.widget is root:
-            for timer in root.tk.splitlist(root.tk.call("after", "info")):
-                root.after_cancel(timer)
 
-    root.bind("<Destroy>", cancel_timers)
-    refresh_session()
-    try:
-        root.mainloop()
-    finally:
-        jobs.shutdown(cancel_futures=True)      # let a running service end before the session does
+def open_window(console, title):
+    app = QApplication.instance() or QApplication(sys.argv[:1])
+    app.setApplicationName("Team OS")
+    theme.apply(app)
+    window = Window(console, title)
+    space = app.primaryScreen().availableSize()
+    window.resize(min(1240, space.width() - 40), min(800, space.height() - 60))
+    window.show()
+    window.raise_()
+    window.activateWindow()
+    app.exec()
+    window.deleteLater()

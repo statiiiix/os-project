@@ -1,194 +1,401 @@
-"""Shared widgets: hover help and readable results."""
-import tkinter as tk
-from tkinter import font as tkfont, ttk
+"""Shared controls: labels, help icons, switches, dialogs and readable results."""
+from PySide6.QtCore import QEvent, QPoint, QRectF, QSize, Qt
+from PySide6.QtGui import QColor, QPainter, QPen
+from PySide6.QtWidgets import (
+    QAbstractItemView, QCheckBox, QComboBox, QDialog, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
+    QLineEdit, QListView, QProgressBar, QPushButton, QScrollArea, QTableWidget, QTableWidgetItem, QTextEdit,
+    QToolTip, QVBoxLayout, QWidget,
+)
 
+from . import theme
 from .glossary import cell, field_help, field_label, table
-
-PAPER, INK, MUTED = "#f8f7f4", "#24212e", "#615c6b"
-NIGHT, LILAC, PLUM = "#211b32", "#c6b5ff", "#573da0"
-CARD, LINE, GREEN, RED = "#ffffff", "#d8d2dd", "#1f7a4d", "#b3261e"
-FONT, MONO = "Segoe UI", "Consolas"
-ICON = "ⓘ"
+from .theme import ACCENT, GREEN, INK, MUTED, RED
 
 
-def show_tip(widget, x, y, text):
-    """Show an explanation near a screen position.
-
-    It is placed inside the main window, because separate windows can open on
-    another screen while the app is in full-screen mode.
-    """
-    root = widget.winfo_toplevel()
-    tip = getattr(root, "help_tip", None)
-    if tip is None or not tip.winfo_exists():
-        tip = root.help_tip = tk.Label(root, bg=NIGHT, fg="white", font=(FONT, 13), justify="left",
-                                       wraplength=320, padx=14, pady=10, highlightthickness=1,
-                                       highlightbackground=LILAC)
-    tip.configure(text=text)
-    width, height = tip.winfo_reqwidth(), tip.winfo_reqheight()
-    x, y = x - root.winfo_rootx() + 12, y - root.winfo_rooty() + 16
-    if y + height > root.winfo_height() - 8:
-        y -= height + 32                        # no room below, so go above
-    tip.place(x=max(8, min(x, root.winfo_width() - width - 8)), y=max(8, y))
-    tip.lift()
+def label(text="", size=13, color=INK, bold=False, wrap=False, mono=False):
+    result = QLabel(text)
+    result.setTextFormat(Qt.TextFormat.PlainText)       # text from files and users is never read as HTML
+    result.setFont(theme.font(size, bold, mono))
+    result.setStyleSheet(f"color: {color}; background: transparent;")
+    result.setWordWrap(wrap)
+    return result
 
 
-def hide_tip(widget):
-    try:
-        tip = getattr(widget.winfo_toplevel(), "help_tip", None)
-        if tip is not None:
-            tip.place_forget()
-    except tk.TclError:                         # the window is closing
-        pass
+def button(text, action=None, kind="", icon=None):
+    """kind: "" (normal), "primary", "danger" or "link"."""
+    result = QPushButton(text)
+    result.setObjectName(kind)
+    result.setAutoDefault(False)
+    result.setCursor(Qt.CursorShape.PointingHandCursor)
+    if icon:
+        result.setIcon(theme.icon(icon, "#ffffff" if kind == "primary" else ACCENT if kind == "link" else INK))
+    if action:
+        result.clicked.connect(lambda: action())
+    return result
 
 
-def help_icon(parent, text, size=14):
+def card(name="card"):
+    frame = QFrame()
+    frame.setObjectName(name)
+    return frame
+
+
+def rows(parent=None, margin=0, gap=8):
+    layout = QVBoxLayout(parent)
+    layout.setContentsMargins(margin, margin, margin, margin)
+    layout.setSpacing(gap)
+    return layout
+
+
+def columns(parent=None, margin=0, gap=8):
+    layout = QHBoxLayout(parent)
+    layout.setContentsMargins(margin, margin, margin, margin)
+    layout.setSpacing(gap)
+    return layout
+
+
+def empty(layout):
+    """Remove everything from a layout."""
+    while layout.count():
+        item = layout.takeAt(0)
+        if item.widget():
+            item.widget().hide()
+            item.widget().deleteLater()
+        elif item.layout():
+            empty(item.layout())
+
+
+def tip(text):
+    """Help text that wraps at a comfortable width."""
+    safe = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\n", "<br>")
+    return f'<div style="width: 300px;">{safe}</div>'
+
+
+class HelpIcon(QLabel):
     """A small icon that explains something while the mouse or the keyboard focus is on it."""
-    icon = tk.Label(parent, text=ICON, bg=parent["bg"], fg=PLUM, font=(FONT, size), cursor="question_arrow",
-                    takefocus=True, highlightthickness=2, highlightbackground=parent["bg"], highlightcolor=PLUM)
-    icon.help_text = text
-    for event in ("<Enter>", "<Button-1>"):
-        icon.bind(event, lambda e: show_tip(icon, e.x_root, e.y_root, icon.help_text))
-    icon.bind("<FocusIn>", lambda e: show_tip(icon, icon.winfo_rootx() + icon.winfo_width() // 2,
-                                              icon.winfo_rooty() + icon.winfo_height() // 2, icon.help_text))
-    for event in ("<Leave>", "<FocusOut>", "<Destroy>"):
-        icon.bind(event, lambda e: hide_tip(icon))
-    return icon
+
+    def __init__(self, text):
+        super().__init__()
+        self.help_text = text
+        self.setFixedSize(22, 22)
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setPixmap(theme.pixmap("info", "#7a7389", 16))
+        self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.setCursor(Qt.CursorShape.WhatsThisCursor)
+        self.setAccessibleName("Help")
+        self.setAccessibleDescription(text)
+        self.setToolTip(tip(text))
+
+    def _show(self):
+        QToolTip.showText(self.mapToGlobal(QPoint(8, 18)), self.toolTip(), self)
+
+    def mousePressEvent(self, event):
+        self._show()
+
+    def focusInEvent(self, event):
+        self.setPixmap(theme.pixmap("info", ACCENT, 20))
+        self._show()
+
+    def focusOutEvent(self, event):
+        self.setPixmap(theme.pixmap("info", "#7a7389", 16))
+        QToolTip.hideText()
 
 
-class ResultView(tk.Frame):
+class Switch(QCheckBox):
+    """An on/off switch."""
+
+    def __init__(self, text="", on=False):
+        super().__init__(text)
+        self.setChecked(on)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def sizeHint(self):
+        return QSize(44 + self.fontMetrics().horizontalAdvance(self.text()) + 2, 26)
+
+    minimumSizeHint = sizeHint
+
+    def hitButton(self, position):
+        return self.rect().contains(position)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setOpacity(1 if self.isEnabled() else 0.45)
+        track = QRectF(2, self.height() / 2 - 9, 32, 18)
+        if self.hasFocus():
+            painter.setPen(QPen(QColor("#b9a6f5"), 2))
+            painter.drawRoundedRect(track.adjusted(-1, -1, 1, 1), 10, 10)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(ACCENT if self.isChecked() else "#aaa3b8"))
+        painter.drawRoundedRect(track, 9, 9)
+        painter.setBrush(QColor("#ffffff"))
+        painter.drawEllipse(QRectF(track.right() - 16 if self.isChecked() else track.left() + 2, track.top() + 2, 14, 14))
+        painter.setPen(QColor(INK))
+        painter.drawText(self.rect().adjusted(42, 0, 0, 0), Qt.AlignmentFlag.AlignVCenter, self.text())
+
+
+class Choice(QComboBox):
+    """A list to pick from, with a rounded menu."""
+
+    def __init__(self, values=()):
+        super().__init__()
+        self.setView(QListView())
+        popup = self.view().window()
+        popup.setWindowFlags(Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint
+                             | Qt.WindowType.NoDropShadowWindowHint)
+        popup.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.addItems([str(value) for value in values])
+
+    def wheelEvent(self, event):
+        event.ignore()                              # scrolling a page must not change a setting
+
+
+class Grid(QTableWidget):
+    """A read-only table where one row can be selected. ``keys`` keeps the selection when rows change."""
+
+    def __init__(self, headings, row_height=36):
+        super().__init__(0, len(headings))
+        self.keys, self._shown = [], []
+        self.setHorizontalHeaderLabels(headings)
+        self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.setAlternatingRowColors(True)
+        self.setShowGrid(False)
+        self.setTabKeyNavigation(False)             # Tab leaves the table
+        self.setWordWrap(False)
+        self.verticalHeader().hide()
+        self.verticalHeader().setMinimumSectionSize(20)
+        self.verticalHeader().setDefaultSectionSize(row_height)
+        header = self.horizontalHeader()
+        header.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        header.setHighlightSections(False)
+        header.setMinimumSectionSize(36)
+
+    def selected(self):
+        row = self.currentRow()
+        return self.keys[row] if 0 <= row < len(self.keys) and self.selectionModel().hasSelection() else None
+
+    def select(self, key):
+        self.selectRow(self.keys.index(key))
+
+    def fill(self, wanted):
+        """wanted: [(key, values, color), ...]. Only cells that changed are touched."""
+        if wanted == self._shown:
+            return
+        chosen, keys = self.selected(), [row[0] for row in wanted]
+        moved = keys != self.keys
+        if moved:
+            self.blockSignals(True)
+            self.clearSelection()
+            self.setCurrentCell(-1, -1)
+            self.setRowCount(len(keys))
+            self.keys, self._shown = keys, []
+        for r, (key, values, color) in enumerate(wanted):
+            if r < len(self._shown) and self._shown[r] == (key, values, color):
+                continue
+            for c, value in enumerate(values):
+                item = self.item(r, c) or QTableWidgetItem()
+                item.setText(str(value))
+                item.setForeground(QColor(color))
+                item.setToolTip(tip(str(value)) if len(str(value)) > 24 else "")
+                if item.tableWidget() is None:
+                    self.setItem(r, c, item)
+        self._shown = list(wanted)
+        if moved:
+            if chosen in keys:
+                self.select(chosen)
+            self.blockSignals(False)
+            if chosen not in keys and chosen is not None:
+                self.itemSelectionChanged.emit()
+
+
+class Dialog(QDialog):
+    """A question in the middle of the window."""
+
+    def __init__(self, parent, title, text, confirm, danger=False):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.setModal(True)
+        self.setFixedWidth(420)
+        self.body = rows(self, 24, 10)
+        self.body.addWidget(label(title, 17, bold=True, wrap=True))
+        if text:
+            self.body.addWidget(label(text, 13, MUTED, wrap=True))
+        self.extra = rows()
+        self.body.addLayout(self.extra)
+        buttons = columns()
+        buttons.addStretch()
+        self.cancel_button = button("Cancel", self.reject)
+        self.ok_button = button(confirm, self.accept, "danger" if danger else "primary")
+        buttons.addWidget(self.cancel_button)
+        buttons.addWidget(self.ok_button)
+        self.body.addSpacing(8)
+        self.body.addLayout(buttons)
+
+
+def confirm(parent, question, effect, action):
+    """Ask before something is lost. Cancel has the keyboard, so Enter alone never deletes."""
+    dialog = Dialog(parent, question, effect, action, danger=True)
+    dialog.cancel_button.setDefault(True)
+    dialog.cancel_button.setFocus()
+    return dialog.exec() == QDialog.DialogCode.Accepted
+
+
+def ask_password(parent, name):
+    """The password, or None if the user cancels."""
+    dialog = Dialog(parent, name, "It is hidden while you type.", "Continue")
+    entry = QLineEdit()
+    entry.setEchoMode(QLineEdit.EchoMode.Password)
+    entry.setAccessibleName(name)
+    dialog.extra.addWidget(entry)
+    dialog.ok_button.setDefault(True)
+    entry.returnPressed.connect(dialog.accept)
+    entry.setFocus()
+    return entry.text() if dialog.exec() == QDialog.DialogCode.Accepted else None
+
+
+class ResultView(QWidget):
     """Shows what a service returned as a table, a list of facts or a message."""
 
-    def __init__(self, parent):
-        super().__init__(parent, bg=PAPER)
-        style = ttk.Style(self)
-        style.configure("Result.Treeview", background=CARD, fieldbackground=CARD, foreground=INK,
-                        rowheight=34, borderwidth=0, font=(FONT, 13))
-        style.map("Result.Treeview", background=[("selected", "#e4dcf5")], foreground=[("selected", INK)])
-        style.configure("Result.Treeview.Heading", background="#ece8f1", foreground=INK, relief="flat",
-                        font=(FONT, 13, "bold"), padding=(8, 8))
-        style.map("Result.Treeview.Heading", background=[("active", "#ddd5ea")])
-        style.configure("Busy.Horizontal.TProgressbar", background=PLUM, troughcolor="#ece8f1", bordercolor=LINE,
-                        lightcolor=PLUM, darkcolor=PLUM)
+    def __init__(self):
+        super().__init__()
+        self.box = rows(self, 0, 10)
 
     def clear(self, message=""):
-        hide_tip(self)
-        for child in self.winfo_children():
-            child.destroy()
+        empty(self.box)
         if message:
-            self._line(message, MUTED)
+            self.box.addWidget(label(message, 13, MUTED, wrap=True))
+            self.box.addStretch()
 
     def busy(self, message):
         """Show that a service is still working."""
-        self.clear(message)
-        bar = ttk.Progressbar(self, mode="indeterminate", length=240, style="Busy.Horizontal.TProgressbar")
-        bar.pack(anchor="w", pady=(10, 0))
-        bar.start(50)
+        self.clear()
+        self.box.addWidget(label(message, 13, MUTED, wrap=True))
+        bar = QProgressBar()
+        bar.setRange(0, 0)
+        bar.setTextVisible(False)
+        bar.setFixedWidth(260)
+        self.box.addWidget(bar)
+        self.box.addStretch()
+
+    def _banner(self, kind, title, color, text=""):
+        frame = card(kind)
+        inside = rows(frame, 14, 4)
+        for line in (label(title, 14, color, True, True), label(text, 13, wrap=True) if text else None):
+            if line:
+                line.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+                inside.addWidget(line)
+        self.box.addWidget(frame)
+        self.box.addStretch()
 
     def error(self, message):
         self.clear()
-        box = tk.Frame(self, bg="#fbe9e7", highlightthickness=1, highlightbackground=RED, padx=16, pady=12)
-        box.pack(fill="x")
-        self._line("That did not work", RED, True, box)
-        self._line(message, INK, False, box)
+        self._banner("bad", "That did not work", RED, message)
 
-    def show(self, result, message=True):
+    def show_result(self, result, message=True):
         """``message`` is False for text the user asked to read, such as a file."""
         self.clear()
         if isinstance(result, dict) and result:
-            self._facts(self, result)
+            self.box.addWidget(self._scroll(self._facts(result)))
         elif isinstance(result, (list, tuple)) and result and all(isinstance(r, dict) for r in result):
             self._table(result)
         elif isinstance(result, (list, tuple, dict)):
             self._text("\n".join(map(str, result)) or "Nothing to show.")
         elif message and "\n" not in str(result):
-            box = tk.Frame(self, bg="#eaf5ef", highlightthickness=1, highlightbackground=GREEN, padx=16, pady=12)
-            box.pack(fill="x")
-            self._line("✓  " + ("Done." if result is None else str(result)), GREEN, True, box)
+            self._banner("good", "Done." if result is None else str(result), GREEN)
         else:
             self._text(str(result))
 
-    def _line(self, text, color, bold=False, parent=None):
-        line = tk.Label(parent or self, text=text, bg=(parent or self)["bg"], fg=color, anchor="w",
-                        justify="left", font=(FONT, 14, "bold" if bold else "normal"))
-        line.pack(fill="x")
-        line.bind("<Configure>", lambda e: line.configure(wraplength=max(200, e.width - 8)))
+    def _scroll(self, widget):
+        area = QScrollArea()
+        area.setWidgetResizable(True)
+        inside = QWidget()
+        inside.setObjectName("page")
+        layout = rows(inside)
+        layout.addWidget(widget)
+        layout.addStretch()
+        area.setWidget(inside)
+        return area
 
     def _text(self, text):
-        frame = tk.Frame(self, bg=CARD, highlightthickness=1, highlightbackground=LINE)
-        frame.pack(fill="both", expand=True)
-        box = tk.Text(frame, font=(MONO, 14), bg=CARD, fg=INK, relief="flat", wrap="word", height=3, width=1,
-                      padx=16, pady=12, spacing1=3, spacing3=3, highlightthickness=0)
-        bar = ttk.Scrollbar(frame, command=box.yview)
-        box.configure(yscrollcommand=bar.set)
-        bar.pack(side="right", fill="y")
-        box.pack(fill="both", expand=True)
-        box.insert("1.0", text)
-        box.configure(state="disabled")
+        frame = card()
+        box = QTextEdit()
+        box.setObjectName("text")
+        box.setFont(theme.font(13, mono=True))
+        box.setReadOnly(True)
+        box.setPlainText(text or "This is empty.")
+        box.setAccessibleName("Result")
+        rows(frame, 10).addWidget(box)
+        self.box.addWidget(frame)
 
-    def _facts(self, parent, record):
-        card = tk.Frame(parent, bg=CARD, highlightthickness=1, highlightbackground=LINE, padx=18, pady=10)
-        card.pack(fill="x")
+    def _facts(self, record):
+        frame = card()
+        grid = QGridLayout(frame)
+        grid.setContentsMargins(18, 14, 18, 14)
+        grid.setHorizontalSpacing(6)
+        grid.setVerticalSpacing(8)
         facts = [(key, value) for key, value in record.items() if value not in (None, "")]
-        rows = len(facts) if len(facts) <= 6 else (len(facts) + 1) // 2
+        height = len(facts) if len(facts) <= 6 else (len(facts) + 1) // 2
+        top = Qt.AlignmentFlag.AlignTop
         for i, (key, value) in enumerate(facts):
-            row, left = i % rows, (i // rows) * 3
-            tk.Label(card, text=field_label(key), bg=CARD, fg=MUTED, font=(FONT, 13)).grid(
-                row=row, column=left, sticky="nw", pady=4)
+            row, left = i % height, (i // height) * 3
+            name = label(field_label(key), 13, MUTED)
+            name.setMinimumHeight(22)               # as high as the help icon
+            grid.addWidget(name, row, left, top)
             if field_help(key):
-                help_icon(card, field_help(key), 13).grid(row=row, column=left + 1, sticky="nw", padx=(4, 18), pady=4)
-            tk.Label(card, text=cell(key, value), bg=CARD, fg=INK, font=(FONT, 13, "bold"), justify="left",
-                     anchor="w", wraplength=520 if rows == len(facts) else 240).grid(
-                row=row, column=left + 2, sticky="nw", padx=(0, 40), pady=4)
+                grid.addWidget(HelpIcon(field_help(key)), row, left + 1, top)
+            text = label(cell(key, value), 13, bold=True, wrap=True)
+            text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            text.setMinimumHeight(22)
+            grid.addWidget(text, row, left + 2, top)
+            grid.setColumnStretch(left + 2, 1)
+        return frame
 
     def _table(self, records):
-        keys, rows = table(records)
-        count = f"{len(rows)} result" + ("" if len(rows) == 1 else "s")
-        tk.Label(self, text=f"{count}.  Select a row to see its details and what they mean.",
-                 bg=PAPER, fg=MUTED, font=(FONT, 12), anchor="w").pack(fill="x", pady=(0, 6))
-        frame = tk.Frame(self, bg=CARD, highlightthickness=1, highlightbackground=LINE)
-        detail = tk.Frame(self, bg=PAPER)
-        detail.pack(side="bottom", fill="x")
-        frame.pack(fill="both", expand=True)
-        grid = ttk.Treeview(frame, columns=keys, show="headings", style="Result.Treeview",
-                            selectmode="browse", height=min(len(rows), 4))
-        normal, bold = tkfont.Font(font=(FONT, 13)), tkfont.Font(font=(FONT, 13, "bold"))
+        keys, values = table(records)
+        count = f"{len(values)} result" + ("" if len(values) == 1 else "s")
+        self.box.addWidget(label(f"{count}. Select a row to see its details and what they mean.", 12, MUTED))
+        frame = card()
+        grid = Grid([field_label(key) for key in keys])
+        grid.setAccessibleName("Results")
         for i, key in enumerate(keys):
-            heading = field_label(key) + (f"  {ICON}" if field_help(key) else "")
-            grid.heading(key, text=heading, anchor="w")
-            wide = max([bold.measure(heading)] + [normal.measure(row[i]) for row in rows]) + 28
-            grid.column(key, width=min(wide, 360), minwidth=min(wide, 360), anchor="w", stretch=i == len(keys) - 1)
-        for i, row in enumerate(rows):
-            grid.insert("", "end", iid=str(i), values=row, tags=("odd",) if i % 2 else ())
-        grid.tag_configure("odd", background="#f7f5fa")
-        down = ttk.Scrollbar(frame, command=grid.yview)
-        across = ttk.Scrollbar(frame, command=grid.xview, orient="horizontal")
-        grid.configure(yscrollcommand=down.set, xscrollcommand=across.set)
-        down.pack(side="right", fill="y")
-        across.pack(side="bottom", fill="x")
-        grid.pack(fill="both", expand=True)
+            if field_help(key):
+                grid.horizontalHeaderItem(i).setToolTip(tip(field_help(key)))
+        grid.fill([(i, tuple(row), INK) for i, row in enumerate(values)])
+        grid.resizeColumnsToContents()
+        for i in range(len(keys)):
+            grid.setColumnWidth(i, min(grid.columnWidth(i) + 16, 360))
+        grid.horizontalHeader().setSectionResizeMode(len(keys) - 1, QHeaderView.ResizeMode.Stretch
+                                                     if len(keys) < 6 else QHeaderView.ResizeMode.Interactive)
+        rows(frame, 6).addWidget(grid)
+        self.box.addWidget(frame, 1)
+        detail = rows()
+        self.box.addLayout(detail)
 
-        def hover(event):
-            text = ""
-            if grid.identify_region(event.x, event.y) == "heading":
-                text = field_help(grid.column(grid.identify_column(event.x), "id"))
-            if text:
-                show_tip(grid, event.x_root, event.y_root, text)
-            else:
-                hide_tip(grid)
+        def details():
+            empty(detail)
+            if grid.selected() is not None:
+                detail.addWidget(self._facts(records[grid.selected()]))
 
-        def details(event):
-            for child in detail.winfo_children():
-                child.destroy()
-            if grid.selection():
-                detail.configure(pady=8)
-                self._facts(detail, records[int(grid.selection()[0])])
+        grid.itemSelectionChanged.connect(details)
 
-        def enter(event):
-            if not grid.selection():            # so that the arrow keys have a row to start from
-                grid.focus("0")
-                grid.selection_set("0")
 
-        grid.bind("<FocusIn>", enter)
-        grid.bind("<Motion>", hover)
-        grid.bind("<Leave>", lambda e: hide_tip(grid))
-        grid.bind("<<TreeviewSelect>>", details)
+class Watch(QWidget):
+    """Marks a frame while the text field inside it has the keyboard."""
+
+    def __init__(self, field, frame):
+        super().__init__(frame)
+        self.hide()
+        self.frame = frame
+        field.installEventFilter(self)
+
+    def eventFilter(self, watched, event):
+        if event.type() in (QEvent.Type.FocusIn, QEvent.Type.FocusOut):
+            self.frame.setProperty("typing", event.type() == QEvent.Type.FocusIn)
+            self.frame.style().unpolish(self.frame)
+            self.frame.style().polish(self.frame)
+        return False

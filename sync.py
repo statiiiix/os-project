@@ -91,7 +91,9 @@ def get_sandbox(session_id: str | None) -> Sandbox:
     if _sandbox is None or _sandbox.closed or _owner != session_id:
         if _sandbox is not None:
             _sandbox.close()
-        _sandbox, _owner = Sandbox(open_disk(session_id, FOLDER)), session_id
+        # With the team's scheduler, the processes are real apps. Without it, the sandbox has its own CPU.
+        real = getattr(sys.modules.get("process_sync_ai"), "sandbox_cpu", lambda: None)
+        _sandbox, _owner = Sandbox(open_disk(session_id, FOLDER), real()), session_id
     return _sandbox
 
 
@@ -141,9 +143,9 @@ def sys_semaphore(session_id: str, name: str, value: int) -> str:
 
 
 def open_panel(parent):
-    """Build the desktop app (imported here so the terminal works without Tkinter)."""
+    """Build the desktop app (imported here so the terminal works without Qt)."""
     from sync_panel import SyncPanel
-    return SyncPanel(parent, get_sandbox(_console.session_id))
+    return SyncPanel(parent, get_sandbox(_console.session_id), sys.modules.get("process_sync_ai"), _console)
 
 
 def register(console) -> None:
@@ -152,7 +154,10 @@ def register(console) -> None:
     _security, _console = console.security, console
     console.register("spawn", sys_spawn)
     console.register("run", sys_run)
-    console.register("ps", sys_ps)
-    console.register("kill", sys_kill)
+    # With the team's scheduler, these two names belong to the real apps. The sandbox window
+    # has its own list of processes and its own buttons to end them.
+    for name, function in (("ps", sys_ps), ("kill", sys_kill)):
+        if name not in console.commands:
+            console.register(name, function)
     console.register("semaphore", sys_semaphore)
-    console.register_app("Process Sync", "⇄", "#573da0", open_panel, commands=("spawn",))
+    console.register_app("Process Sync", "sync", "#573da0", open_panel, commands=("spawn", "run", "semaphore"))

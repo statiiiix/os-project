@@ -13,6 +13,8 @@ import team_services  # noqa: E402
 from gui.core import Console  # noqa: E402
 
 PASSWORD = "Str0ng!Pass#77"
+# These bring their own titles and help, through console.describe. Their text is not in gui/catalog.py.
+DESCRIBE_THEMSELVES = {"cpu_scheduling_ipc", "process_sync_ai"}
 
 
 class TeamIntegrationTests(unittest.TestCase):
@@ -32,6 +34,10 @@ class TeamIntegrationTests(unittest.TestCase):
     def tearDown(self):
         if self.console.session_id is not None:
             self.console.invoke("logout", {})
+
+    def commands_in_catalog(self):
+        return {name: command for name, command in self.console.commands.items()
+                if command.function.__module__ not in DESCRIBE_THEMSELVES}
 
     def run_line(self, line):
         return self.console.line(line, lambda label: "")
@@ -93,14 +99,14 @@ class TeamIntegrationTests(unittest.TestCase):
 
     def test_every_command_has_a_readable_name(self):
         from gui.catalog import TITLES
-        self.assertEqual(set(self.console.commands) - set(TITLES), set())
+        self.assertEqual(set(self.commands_in_catalog()) - set(TITLES), set())
 
     def test_every_setting_is_explained(self):
         from gui.catalog import ABOUT
         from gui.glossary import CHOICES, FIELDS
         from security_service.permissions import ACTION_TO_BIT
         import io_service
-        for name, command in self.console.commands.items():
+        for name, command in self.commands_in_catalog().items():
             self.assertIn(name, ABOUT)
             for field in command.fields:
                 self.assertIn(field.name, FIELDS, f"{name} {field.name}")

@@ -3,6 +3,8 @@
 FIELDS: name used in the code -> (name on screen, explanation shown on hover).
 A name that is not listed still works: it is shown as it is, without help.
 """
+import re
+
 FIELDS = {
     # Accounts
     "username": ("Username", "The name the person signs in with."),
@@ -128,7 +130,9 @@ CODED = {"state", "status", "device_type", "op_type", "event"}
 
 
 def field_label(name):
-    return FIELDS[name][0] if name in FIELDS else str(name).replace("_", " ").capitalize()
+    if name in FIELDS:
+        return FIELDS[name][0]
+    return re.sub(r"(?<=[a-z])(?=[A-Z])", " ", str(name)).replace("_", " ").capitalize()
 
 
 def field_help(name):

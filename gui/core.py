@@ -3,7 +3,7 @@ import inspect
 import shlex
 from dataclasses import dataclass
 
-from .catalog import about, grouped, title
+from . import catalog
 from .glossary import CHOICES, cell, field_help, field_label, table
 
 TABLE_WIDTH = 130      # wider tables are printed as one block per record
@@ -83,6 +83,7 @@ class Console:
         self.commands = {}
         self.apps = {}
         self.app_commands = {}
+        self.described = {}     # what services tell about their own commands, see describe()
         self.result = None      # what the last command returned, before formatting
         self.session_id = None
         self.username = None
@@ -106,22 +107,58 @@ class Console:
         self.commands[name] = Command(function, fields, session, admin_only)
 
     def register_app(self, name, icon, color, build, commands=()):
-        """Add a screen to the desktop. ``build(parent)`` returns its Tkinter widget.
+        """Add a screen to the window. ``build(parent)`` returns its Qt widget.
 
-        In the menu, ``commands`` open this app instead of a form. The widget's
-        ``open_command(name)`` is called so that it can show the right page. It may
-        keep the open page in ``command`` and send <<PageChanged>> when that changes.
+        ``commands`` are done in this screen, so they get no form of their own. The window
+        calls the widget's ``close()`` when the session ends, so that it can stop its work.
         """
         if name in self.apps:
             raise ValueError(f"App already exists: {name}")
         self.apps[name] = (icon, color, build)
         self.app_commands.update(dict.fromkeys(commands, name))
 
+    def describe(self, name, title, group, about, choices=None, confirm=None):
+        """A service can bring the texts of its own command, instead of listing it in catalog.py.
+
+        ``choices`` gives the possible answers for a setting: {setting: list, or a function that returns one}.
+        """
+        self.described[name] = (title, group, about, choices or {}, confirm)
+
+    def title(self, name):
+        return self.described[name][0] if name in self.described else catalog.title(name)
+
+    def about(self, name):
+        return self.described[name][2] if name in self.described else catalog.about(name, self.commands[name].function)
+
+    def grouped(self, names):
+        """[(group, [command, ...]), ...], in the order of the menu."""
+        names = list(names)
+        groups = dict(catalog.grouped([name for name in names if name not in self.described]))
+        for name in names:
+            if name in self.described:
+                groups.setdefault(self.described[name][1], []).append(name)
+        return list(groups.items())
+
+    def choices(self, name, field):
+        """The possible answers for a setting, or None if the user may type anything."""
+        own = self.described[name][3].get(field) if name in self.described else None
+        return list(own() if callable(own) else own) if own else CHOICES.get(field)
+
+    def confirmation(self, name, values):
+        """(question, what will happen) for a command that asks first, or None."""
+        if name in self.described:
+            question = self.described[name][4]
+            return (question, self.about(name)) if question else None
+        if name in catalog.CONFIRM:
+            question, effect = catalog.CONFIRM[name]
+            return question.format(**values), effect
+        return None
+
     def help(self):
         lines = []
         for group, names in ([("Start here", ["login"])] if self.session_id is None
-                             else grouped(self.available_commands())):
-            lines += [group.upper()] + [f"  {title(n):<24}{self.usage(n)}" for n in names] + [""]
+                             else self.grouped(self.available_commands())):
+            lines += [group.upper()] + [f"  {self.title(n):<24}{self.usage(n)}" for n in names] + [""]
         return "\n".join(lines) + ("<needed>  [optional]  Passwords are asked for privately.\n"
                                    "Type help and a command to have it explained, for example: help "
                                    + ("login" if self.session_id is None else "ls"))
@@ -130,11 +167,11 @@ class Console:
         if name not in self.available_commands():
             raise ValueError(f"No command called {name}. Type help to list them.")
         command = self.commands[name]
-        lines = [title(name).upper(), about(name, command.function), "", f"Type:  {self.usage(name)}"]
+        lines = [self.title(name).upper(), self.about(name), "", f"Type:  {self.usage(name)}"]
         for field in command.fields:
             lines += ["", f"  {field.name}", f"    {field_help(field.name) or field_label(field.name)}"]
-            if field.name in CHOICES:
-                lines.append(f"    Choose from: {', '.join(CHOICES[field.name])}")
+            if self.choices(name, field.name):
+                lines.append(f"    Choose from: {', '.join(self.choices(name, field.name))}")
             if field.default is not field.empty:
                 lines.append(f"    If left out: {field.default}")
         return "\n".join(lines)
