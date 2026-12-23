@@ -56,6 +56,17 @@ class GuiTests(unittest.TestCase):
         console.describe("launch", "Start an app", "Apps", "Starts one app.", {"appName": lambda: ["Editor", "Game"]},
                          "Start it?")
         sync.register(console)
+        self.events = [{"id": 1, "time": "10:00:00", "text": "Editor started", "level": "info"}]
+        self.panel_threads = set()
+
+        def files(session_id):
+            self.panel_threads.add(threading.current_thread())
+            return [{"name": "a.txt", "_actions": [["Read", "ls", {"path": "/a.txt"}], ["Write", "write", {"path": "/a.txt"}],
+                                                   ["Delete", "rm", {"path": "/a.txt"}]]}]
+
+        console.registerPanel("CPUs", lambda session_id: {"CPU busy": "50%"})
+        console.registerPanel("My files", files)
+        console.registerFeed(lambda session_id, after=0: [e for e in self.events if e["id"] > after])
         self.window = gui.Window(console, "Test")
         self.window.resize(1240, 800)
         self.window.show()
@@ -102,6 +113,56 @@ class GuiTests(unittest.TestCase):
 
     def field(self, name):
         return self.window.entries[name][0]
+
+    def cells(self):
+        grid = self.window.dashboard.grid
+        return [grid.item(r, c).text() for r in range(grid.rowCount()) for c in range(grid.columnCount()) if grid.item(r, c)]
+
+    def test_dashboard_shows_panels_and_events(self):
+        self.pick("dashboard")
+        self.assertTrue(wait(lambda: self.window.dashboard.grid is not None, 3))
+        self.assertEqual(self.cells(), ["CPU busy", "50%"])
+        self.events.append({"id": 2, "time": "10:00:01", "text": "Editor ended", "level": "warning"})
+        log = self.window.dashboard.log
+        self.assertTrue(wait(lambda: "Editor ended" in log.toPlainText(), 3))       # by itself
+        self.assertEqual(log.toPlainText().count("Editor started"), 1)
+        self.press("My files")
+        self.assertTrue(wait(lambda: "a.txt" in self.cells(), 3))
+        self.assertNotIn(threading.main_thread(), self.panel_threads)
+
+    def test_dashboard_buttons(self):
+        self.pick("dashboard")
+        self.press("My files")
+        self.assertTrue(wait(lambda: any(b.text() == "Delete" for b in self.all(QPushButton)), 3))
+        with mock.patch.object(gui, "confirm", return_value=False) as ask:
+            self.press("Delete")
+            self.assertIn("/a.txt", ask.call_args.args[1])
+            wait()
+            self.assertEqual(self.deleted, [])
+            ask.return_value = True
+            self.press("Delete")
+            self.assertTrue(self.shows("Deleted /a.txt"))
+        self.assertEqual(self.window.view, "dashboard")
+        self.press("Write")                                     # the text is missing, so the form asks for it
+        self.assertEqual((self.window.view, self.field("path").text()), ("write", "/a.txt"))
+        self.assertTrue(self.field("text").hasFocus())
+        self.press("Back to Dashboard")
+        self.press("Read")
+        self.assertTrue(wait(lambda: self.window.pending == 0, 3))
+        self.assertEqual(self.window.view, "ls")
+
+    def test_dashboard_pauses_when_nobody_is_there(self):
+        self.pick("dashboard")
+        board = self.window.dashboard
+        self.assertTrue(wait(lambda: board.grid is not None and not board.loading, 3))
+        board.tick()
+        wait(lambda: not board.loading, 3)
+        board.used -= 1000
+        with mock.patch.object(board, "refresh") as refresh:
+            board.tick()
+            refresh.assert_not_called()
+        self.pick("home")
+        self.assertFalse(board.timer.isActive())
 
     def test_delete_asks_first(self):
         self.pick("rm")

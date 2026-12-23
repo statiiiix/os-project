@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
 from . import theme
 from .catalog import OPEN_AT_ONCE, OPEN_AT_ONCE_ADMIN
 from .core import secret
+from .dashboard import Dashboard
 from .glossary import field_help, field_label
 from .theme import ACCENT, ACCENT_SOFT, INK, LILAC, LINE, MUTED, RED
 from .widgets import (
@@ -261,7 +262,7 @@ class Window(QWidget):
         self.form_id = 0                # changes with every form, so that a late result is not shown on another one
         self.waiting = None             # the form_id of the form that is running now
         self.entries, self.screens = {}, {}
-        self.first_field = self.action_button = self.today = None
+        self.first_field = self.action_button = self.today = self.dashboard = None
         self._done.connect(self._finish)
 
         self.outer = QStackedWidget()
@@ -367,6 +368,8 @@ class Window(QWidget):
         page = QWidget()
         page.setObjectName("page")
         layout = rows(page, 28, 0)
+        self.to_dashboard = button("Back to Dashboard", lambda: self.open_page("dashboard"), "link")
+        layout.addWidget(self.to_dashboard, alignment=Qt.AlignmentFlag.AlignLeft)
         self.headline, self.about = label("", 24, bold=True), label("", 14, MUTED, wrap=True)
         layout.addWidget(self.headline)
         layout.addSpacing(4)
@@ -426,6 +429,9 @@ class Window(QWidget):
         layout.addSpacing(8)
         apps = [("terminal", "Terminal", "Control everything with commands", "#3a3450",
                  lambda: self.open_page("terminal"))]
+        if self.console.panels:
+            apps.insert(0, ("list", "Dashboard", "See what the system is doing now", "#1f6f8b",
+                            lambda: self.open_page("dashboard")))
         apps += [(icon, name, "Open this app", color, lambda n=name: self.open_page(n))
                  for name, (icon, color, build) in self.console.apps.items()]
         services = [(theme.GROUP_ICONS.get(group, "apps"), group, ", ".join(map(self.console.title, names)), ACCENT,
@@ -467,6 +473,8 @@ class Window(QWidget):
         self.menu.active = ""
         if signed_in:
             self.menu.add("Home", "home", "home")
+            if console.panels:
+                self.menu.add("Dashboard", "dashboard", "list", words=" ".join(console.panels) + " what's happening")
             self.menu.add("Terminal", "terminal", "terminal", words="command line")
             for name, (icon, color, build) in console.apps.items():
                 self.menu.add(name, name, icon, words=" ".join(
@@ -483,6 +491,11 @@ class Window(QWidget):
         self.open_page("home" if signed_in else "login")
 
     def close_screens(self):
+        if self.dashboard is not None:
+            self.dashboard.close()
+            self.pages.removeWidget(self.dashboard)
+            self.dashboard.deleteLater()
+            self.dashboard = None
         while self.screens:
             screen = self.screens.popitem()[1]
             area = screen.parentWidget().parentWidget()
@@ -541,6 +554,11 @@ class Window(QWidget):
             self._tick()
         elif page == "terminal":
             self.pages.setCurrentWidget(self.terminal)
+        elif page == "dashboard":
+            if self.dashboard is None:
+                self.dashboard = Dashboard(self.console, self.jobs, self.panel_action)
+                self.pages.addWidget(self.dashboard)
+            self.pages.setCurrentWidget(self.dashboard)
         elif page in self.console.apps:
             if page not in self.screens:
                 self.screens[page] = self.console.apps[page][2](None)
@@ -550,6 +568,7 @@ class Window(QWidget):
                 self.pages.addWidget(area)
             self.pages.setCurrentWidget(self.screens[page].parentWidget().parentWidget())
         else:
+            self.to_dashboard.hide()
             self._show_form(page)
             self.pages.setCurrentWidget(self.service)
         if move:
@@ -560,6 +579,8 @@ class Window(QWidget):
             self.line.setFocus()
         elif self.view == "home":
             self.menu.setFocus()
+        elif self.view == "dashboard":
+            self.dashboard.tabs.checkedButton().setFocus()
         elif self.view in self.screens:
             self.screens[self.view].setFocus()
             self.screens[self.view].focusNextChild()
@@ -681,6 +702,29 @@ class Window(QWidget):
         self.jobs.submit(work)
         QTimer.singleShot(BUSY_AFTER, self, show_busy)
 
+    def panel_action(self, name, values):
+        """A button in a row of the dashboard. If settings are missing, or there is text to read, open the form."""
+        fields = self.console.commands[name].fields
+        complete = all(field.name in values or field.default is not field.empty for field in fields)
+        if complete and name not in READ_ONLY:
+            asked = self.console.confirmation(name, values)
+            if not asked or confirm(self, *asked, self.console.title(name)):
+                self.run(name, lambda: self.console.invoke(name, {key: str(v) for key, v in values.items()}),
+                         "dashboard")
+            return
+        self.open_page(name)
+        self.to_dashboard.show()
+        for key, value in values.items():
+            widget = self.entries[key][0]
+            if isinstance(widget, Choice):
+                widget.setCurrentText(str(value))
+            elif isinstance(widget, QLineEdit):
+                widget.setText(str(value))
+        if complete:
+            self.run_form()
+        else:
+            next(self.entries[f.name][0] for f in fields if f.name not in values).setFocus()
+
     def _on_page(self, form_used):
         return form_used is not None and form_used == self.form_id and self.view == self.active
 
@@ -702,6 +746,9 @@ class Window(QWidget):
             self._sign_in_failed(error)
             return
         self.write_terminal(name, text if error is None else error, failed=error is not None)
+        if form_used == "dashboard" and self.dashboard is not None:
+            self.dashboard.say(error or text, failed=error is not None)
+            self.dashboard.refresh()
         if self._on_page(form_used):
             if error is not None:
                 self.result_view.error(error)

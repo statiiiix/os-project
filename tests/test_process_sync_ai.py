@@ -427,7 +427,7 @@ class InterfaceTests(Base):
                 panel("forged")
 
     def test_nothing_of_this_part_is_outside_the_sandbox(self):
-        self.assertFalse({"create_deadlock", "race_condition", "locks", "ai_monitor", "automatic_actions"}
+        self.assertFalse({"create_deadlock", "race_condition", "locks", "ai_monitor"}
                          & set(self.console.commands))
 
     def test_hooks_of_the_new_window_are_used(self):

@@ -14,7 +14,7 @@ from gui.core import Console  # noqa: E402
 
 PASSWORD = "Str0ng!Pass#77"
 # These bring their own titles and help, through console.describe. Their text is not in gui/catalog.py.
-DESCRIBE_THEMSELVES = {"cpu_scheduling_ipc", "process_sync_ai"}
+DESCRIBE_THEMSELVES = {"cpu_scheduling_ipc", "file_management", "process_sync_ai"}
 
 
 class TeamIntegrationTests(unittest.TestCase):
@@ -137,6 +137,32 @@ class TeamIntegrationTests(unittest.TestCase):
         users = self.run_line("users")
         self.assertIn("Username", users)
         self.assertNotIn("{", users)
+
+    def test_every_panel_works_and_its_buttons_exist(self):
+        self.assertEqual(set(self.console.panels), {"CPUs", "Apps running", "My files", "Files", "Locks", "AI monitor"})
+        for username, password in (("admin", "Admin@123"), ("student", PASSWORD)):
+            self.login(username, password)
+            self.run_line('launch "Text editor" 2')
+            for title, panel in self.console.panels.items():
+                content = panel(self.console.session_id)
+                self.assertTrue(content, title)
+                for row in content if isinstance(content, list) else []:
+                    for text, command, values in row.get("_actions", []):
+                        self.assertIn(command, self.console.available_commands(), title)
+                        fields = {field.name for field in self.console.commands[command].fields}
+                        self.assertLessEqual(set(values), fields, title)
+            self.run_line("killall")
+            events = self.console.feeds[0](self.console.session_id, 0)
+            self.assertTrue(any("Text editor" in event["text"] for event in events))
+            self.console.invoke("logout", {})
+
+    def test_apps_take_turns_on_one_file(self):
+        self.login("student", PASSWORD)
+        self.run_line("filefight")
+        import cpu_scheduling_ipc
+        self.assertTrue(cpu_scheduling_ipc.kernel.waitUntilAllFinished(30))
+        text = self.run_line("cat 'shared document.txt'")
+        self.assertEqual((text.count("First line"), text.count("Last line")), (10, 10))
 
     def test_io_needs_a_valid_session(self):
         import io_service

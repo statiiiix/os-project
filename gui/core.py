@@ -83,6 +83,8 @@ class Console:
         self.commands = {}
         self.apps = {}
         self.app_commands = {}
+        self.panels = {}        # live panels of the dashboard: {title: function(session_id)}
+        self.feeds = []         # functions(session_id, after_event_id) that return new events
         self.described = {}     # what services tell about their own commands, see describe()
         self.result = None      # what the last command returned, before formatting
         self.session_id = None
@@ -117,6 +119,20 @@ class Console:
         self.apps[name] = (icon, color, build)
         self.app_commands.update(dict.fromkeys(commands, name))
 
+    def registerPanel(self, title, function):
+        """Add a live panel to the dashboard. See gui/dashboard.py for what the function returns."""
+        if title in self.panels:
+            raise ValueError(f"Panel already exists: {title}")
+        self.panels[title] = function
+
+    def registerFeed(self, function):
+        """Add a source of events to "What's happening" on the dashboard.
+
+        The function gets the session and the last event id, and returns the newer events:
+        [{"id", "time", "text", "level"}, ...].
+        """
+        self.feeds.append(function)
+
     def describe(self, name, title, group, about, choices=None, confirm=None):
         """A service can bring the texts of its own command, instead of listing it in catalog.py.
 
@@ -137,7 +153,8 @@ class Console:
         for name in names:
             if name in self.described:
                 groups.setdefault(self.described[name][1], []).append(name)
-        return list(groups.items())
+        order = list(catalog.GROUPS)
+        return sorted(groups.items(), key=lambda item: order.index(item[0]) if item[0] in order else len(order))
 
     def choices(self, name, field):
         """The possible answers for a setting, or None if the user may type anything."""
@@ -146,13 +163,11 @@ class Console:
 
     def confirmation(self, name, values):
         """(question, what will happen) for a command that asks first, or None."""
-        if name in self.described:
-            question = self.described[name][4]
-            return (question, self.about(name)) if question else None
-        if name in catalog.CONFIRM:
+        if name in catalog.CONFIRM:                     # these also tell which file or user it is about
             question, effect = catalog.CONFIRM[name]
             return question.format(**values), effect
-        return None
+        question = self.described[name][4] if name in self.described else None
+        return (question, self.about(name)) if question else None
 
     def help(self):
         lines = []

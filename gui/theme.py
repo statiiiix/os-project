@@ -140,6 +140,9 @@ QPushButton:hover {{ background: #f3f0fa; border-color: #b9b0d0; }}
 QPushButton:pressed {{ background: {ACCENT_SOFT}; }}
 QPushButton:focus {{ border: 2px solid {ACCENT}; padding: 0 13px; min-height: 28px; }}
 QPushButton:disabled {{ color: #a19bad; background: #f4f2f7; border-color: #e6e3ec; }}
+QPushButton[tab="true"]:checked {{ background: {ACCENT_SOFT}; border-color: {ACCENT}; color: {ACCENT}; font-weight: 600; }}
+QPushButton[small="true"] {{ min-height: 24px; padding: 0 9px; border-radius: 6px; }}
+QPushButton[small="true"]:focus {{ min-height: 22px; padding: 0 8px; }}
 QPushButton#primary {{ background: {ACCENT}; color: white; border: 2px solid {ACCENT}; font-weight: 600;
                        padding: 0 18px; min-height: 32px; }}
 QPushButton#primary:hover, QPushButton#primary:pressed {{ background: {ACCENT_DARK}; border-color: {ACCENT_DARK}; }}

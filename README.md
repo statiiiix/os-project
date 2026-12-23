@@ -34,9 +34,10 @@ Type `help` to list the commands.
 |---|---|---|---|
 | Interface (GUI and CLI) | `gui/` | - | [gui/README.md](gui/README.md) |
 | Security | `security_service/` | `security.py` | [security_service/README.md](security_service/README.md) |
+| CPU scheduling and IPC | `cpu_scheduling_ipc.py` | `cpu_scheduling_ipc.py` | - |
 | File management | `file_management.py` | `file_management.py` | [FILE_MANAGEMENT.md](FILE_MANAGEMENT.md) |
 | I/O management | `io_management/` | `io_service.py` | [io_management/README.md](io_management/README.md) |
-| Process synchronization | `process_sync/` | `sync.py` | [process_sync/README.md](process_sync/README.md) |
+| Process synchronization | `process_sync/`, `process_sync_ai.py` | `sync.py` | [process_sync/README.md](process_sync/README.md) |
 
 `team_services.py` loads all of them into one console.
 

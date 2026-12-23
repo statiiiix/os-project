@@ -27,6 +27,7 @@ FIELDS = {
     # Files and permissions
     "path": ("Path", "Where the file or folder is, starting with /. Example: /home/admin/notes.txt"),
     "new_path": ("New path", "Where it should go, including the new name. Example: /shared/notes.txt"),
+    "folder": ("Folder", "The folder to open. Commands with only a name then work inside it."),
     "new_name": ("New name", "Only the name, without folders. Example: plan.txt"),
     "text": ("Text", "The words to put in the file."),
     "owner": ("Owner", "The user this item belongs to. The owner normally has the most rights."),
