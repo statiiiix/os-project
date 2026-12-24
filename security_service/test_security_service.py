@@ -446,6 +446,159 @@ class TestMultithreadingAndAIMonitor(unittest.TestCase):
         finally:
             sec.shutdown()
 
+    def test_path_traversal_and_input_limits(self) -> None:
+        sec = SecurityService(
+            db_path=":memory:",
+            bcrypt_rounds=4,
+            start_monitor=False,
+        )
+        try:
+            admin_sid = sec.sys_login("admin", "Admin@123")["session_id"]
+            sec.sys_create_user(admin_sid, "aya", "Aya@Pass1", role="user")
+            aya_sid = sec.sys_login("aya", "Aya@Pass1")["session_id"]
+
+            # Path traversal must collapse before checking permissions
+            with self.assertRaises(PermissionDeniedError):
+                sec.sys_check_permission(aya_sid, "/home/aya/../../system/config.sys", "write")
+            with self.assertRaises(PermissionDeniedError):
+                sec.sys_check_permission(aya_sid, "/home/x/../../etc", "write")
+
+            # Relative '..' rejected with a clean ValueError
+            with self.assertRaises(ValueError):
+                sec.sys_check_permission(aya_sid, "../etc/passwd", "read")
+
+            # Oversized password (>72 bytes) and oversized resource (>256 chars) rejected cleanly
+            with self.assertRaises(ValueError):
+                sec.sys_create_user(admin_sid, "longpw", "A" * 100, role="user")
+            with self.assertRaises(ValueError):
+                sec.sys_check_permission(aya_sid, "/" + "a" * 300, "read")
+        finally:
+            sec.shutdown()
+
+    def test_ephemeral_process_resources_stay_in_memory_only(self) -> None:
+        import os
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as d:
+            db = os.path.join(d, "eph.db")
+            sec = SecurityService(db_path=db, bcrypt_rounds=4, start_monitor=False)
+            try:
+                admin_sid = sec.sys_login("admin", "Admin@123")["session_id"]
+                sec.sys_create_user(admin_sid, "runner", "Run@1234", role="user")
+                runner_sid = sec.sys_login("runner", "Run@1234")["session_id"]
+
+                proc_res = "process:boot1-42"
+                self.assertTrue(sec.sys_register_resource(runner_sid, proc_res, "rwx------"))
+                self.assertTrue(sec.sys_check_permission(runner_sid, proc_res, "kill"))
+                # Must NOT exist in SQLite resources table
+                self.assertIsNone(sec._storage.get_resource(proc_res))
+                # Must NOT pollute persistent lsres list
+                paths = [r["resource_path"] for r in sec.sys_list_resources(runner_sid)]
+                self.assertNotIn(proc_res, paths)
+                self.assertTrue(sec.sys_remove_resource(proc_res))
+            finally:
+                sec.shutdown()
+
+    def test_subscribers_called_without_holding_lock(self) -> None:
+        sec = SecurityService(db_path=":memory:", bcrypt_rounds=4, start_monitor=False)
+        try:
+            lock_acquired = threading.Event()
+            callback_ran = threading.Event()
+
+            def subscriber(event: dict) -> None:
+                if event.get("event_type") != "PERMISSION_GRANTED":
+                    return
+                callback_ran.set()
+
+                def probe_lock() -> None:
+                    got = sec._lock.acquire(timeout=0.5)
+                    if got:
+                        lock_acquired.set()
+                        sec._lock.release()
+
+                t = threading.Thread(target=probe_lock)
+                t.start()
+                t.join(timeout=1.0)
+
+            sec.subscribe_events(subscriber)
+            admin_sid = sec.sys_login("admin", "Admin@123")["session_id"]
+            sec.sys_check_permission(admin_sid, "/shared", "read")
+            self.assertTrue(callback_ran.is_set(), "Subscriber should have been called.")
+            self.assertTrue(lock_acquired.is_set(), "sec._lock must NOT be held during subscriber callback.")
+        finally:
+            sec.shutdown()
+
+    def test_hot_path_latency_under_1ms(self) -> None:
+        import os
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as d:
+            db = os.path.join(d, "bench.db")
+            sec = SecurityService(db_path=db, bcrypt_rounds=4, start_monitor=False)
+            try:
+                sid = sec.sys_login("admin", "Admin@123")["session_id"]
+                sec.sys_create_user(sid, "u1", "Pass@1234", role="user")
+                usid = sec.sys_login("u1", "Pass@1234")["session_id"]
+                sec.sys_register_resource(usid, "/home/u1/doc.txt", "rwxr-x---")
+
+                n = 100
+                t0 = time.perf_counter()
+                for _ in range(n):
+                    sec.sys_get_current_user(usid)
+                self.assertLess((time.perf_counter() - t0) * 1000 / n, 1.0)
+
+                t0 = time.perf_counter()
+                for _ in range(n):
+                    sec.sys_check_permission(usid, "/home/u1/doc.txt", "read")
+                self.assertLess((time.perf_counter() - t0) * 1000 / n, 1.0)
+
+                t0 = time.perf_counter()
+                for i in range(n):
+                    sec.sys_register_resource(usid, f"process:bench-{i}", "rwx------")
+                self.assertLess((time.perf_counter() - t0) * 1000 / n, 1.0)
+
+                t0 = time.perf_counter()
+                for i in range(n):
+                    sec.sys_remove_resource(f"process:bench-{i}")
+                self.assertLess((time.perf_counter() - t0) * 1000 / n, 1.0)
+            finally:
+                sec.shutdown()
+
+    def test_ai_monitor_alert_only_on_slow_permission_denials(self) -> None:
+        sec = SecurityService(
+            db_path=":memory:",
+            bcrypt_rounds=4,
+            start_monitor=True,
+            enable_ai_monitor=True,
+            ai_auto_lock=True,
+        )
+        try:
+            admin_sid = sec.sys_login("admin", "Admin@123")["session_id"]
+            sec.sys_create_user(admin_sid, "slowpoke", "Slow@1234", role="user")
+            sid = sec.sys_login("slowpoke", "Slow@1234")["session_id"]
+
+            # 4 permission denials spread beyond the 10s burst window -> alert-only, NOT locked
+            now = time.time()
+            monitor = sec._ai_monitor
+            for idx, ts in enumerate([now - 50, now - 35, now - 20, now - 1]):
+                monitor.process_event({
+                    "timestamp": ts,
+                    "event_type": "PERMISSION_DENIED",
+                    "username": "slowpoke",
+                    "session_id": sid,
+                    "resource": f"/system/file_{idx}.cfg",
+                    "action": "write",
+                    "success": False,
+                    "details": "Denied",
+                })
+
+            # Session must still work and account must remain unlocked
+            self.assertEqual(sec.sys_get_current_user(sid)["username"], "slowpoke")
+            users = {u["username"]: u for u in sec.sys_list_users(admin_sid)}
+            self.assertFalse(users["slowpoke"]["is_locked"])
+        finally:
+            sec.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

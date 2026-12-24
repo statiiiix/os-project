@@ -369,6 +369,7 @@ class AISecurityMonitor:
         self._user_failures: dict[str, deque[dict[str, Any]]] = {}
         self._user_total_ts: dict[str, deque[float]] = {}
         self._last_alert_time: dict[str, float] = {}
+        self._last_mitigation_time: dict[str, float] = {}
         self._alerts: list[dict[str, Any]] = []
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -448,11 +449,29 @@ class AISecurityMonitor:
             if not is_anomaly:
                 return None
 
-            # Cooldown per user to avoid repeated duplicate alerts for the same burst
-            last_alert = self._last_alert_time.get(username, 0.0)
-            if (now - last_alert) < self.alert_cooldown_sec:
-                return None
-            self._last_alert_time[username] = now
+            # Strong evidence is required before auto-locking or revoking a session;
+            # milder permission-denial anomalies stay alert-only.
+            failed_logins, denied_actions, failed_rate_10s, _, _ = features
+            strong_evidence = (
+                failed_logins >= 4 or (denied_actions >= 5 and failed_rate_10s >= 4)
+            ) and risk_score >= 0.70
+
+            should_lock = self.auto_lock and strong_evidence
+            should_revoke = self.auto_revoke and strong_evidence
+
+            # Separate cooldowns so an earlier alert-only warning never blocks
+            # escalation when strong evidence arrives right afterward.
+            if should_lock or should_revoke:
+                last_mit = self._last_mitigation_time.get(username, 0.0)
+                if (now - last_mit) < self.alert_cooldown_sec:
+                    return None
+                self._last_mitigation_time[username] = now
+                self._last_alert_time[username] = now
+            else:
+                last_alert = self._last_alert_time.get(username, 0.0)
+                if (now - last_alert) < self.alert_cooldown_sec:
+                    return None
+                self._last_alert_time[username] = now
 
             reason = self._build_reason(features, risk_score)
             alert_record = {
@@ -462,6 +481,7 @@ class AISecurityMonitor:
                 "risk_score": risk_score,
                 "features": dict(zip(SecurityAnomalyDetector.FEATURE_NAMES, features)),
                 "reason": reason,
+                "strong_evidence": strong_evidence,
             }
 
         # Execute mitigation BEFORE recording alert so readers see post-mitigation state
@@ -469,8 +489,8 @@ class AISecurityMonitor:
             event.get("session_id"),
             reason,
             username=username,
-            lock_user=self.auto_lock,
-            revoke_session=self.auto_revoke,
+            lock_user=should_lock,
+            revoke_session=should_revoke,
             risk_score=risk_score,
         )
         with self._lock:

@@ -20,6 +20,10 @@ class SecurityStorage:
         self._lock = lock if lock is not None else threading.RLock()
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        if self.db_path != ":memory:":
+            with self._lock:
+                self._conn.execute("PRAGMA journal_mode=WAL;")
+                self._conn.execute("PRAGMA synchronous=NORMAL;")
         self._init_schema()
 
     def _init_schema(self) -> None:
@@ -89,6 +93,12 @@ class SecurityStorage:
                 "SELECT * FROM users WHERE username = ?", (username,)
             ).fetchone()
             return dict(row) if row else None
+
+    def get_all_users_full(self) -> list[dict[str, Any]]:
+        """Return every column for all users to warm the in-memory cache on boot."""
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM users").fetchall()
+            return [dict(r) for r in rows]
 
     def list_users(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -297,9 +307,56 @@ class SecurityStorage:
             self._conn.commit()
             return cur.rowcount > 0
 
+    def delete_ephemeral_process_resources(self) -> int:
+        """Remove any leftover 'process:*' entries from older runs on boot."""
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM resources WHERE resource_path LIKE 'process:%'"
+            )
+            self._conn.commit()
+            return cur.rowcount
+
     # ------------------------------------------------------------------
     # Audit Logs
     # ------------------------------------------------------------------
+    def get_max_log_id(self) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COALESCE(MAX(id), 0) AS max_id FROM security_logs"
+            ).fetchone()
+            return int(row["max_id"]) if row else 0
+
+    def add_logs_batch(self, events: list[dict[str, Any]]) -> None:
+        """Insert multiple audit log events in a single SQLite transaction."""
+        if not events:
+            return
+        rows = [
+            (
+                event.get("id"),
+                event["timestamp"],
+                event["event_type"],
+                event.get("username"),
+                event.get("session_id"),
+                event.get("resource"),
+                event.get("action"),
+                1 if event.get("success", True) else 0,
+                event.get("details", ""),
+                float(event.get("risk_score", 0.0)),
+            )
+            for event in events
+        ]
+        with self._lock:
+            self._conn.executemany(
+                """
+                INSERT OR REPLACE INTO security_logs (
+                    id, timestamp, event_type, username, session_id,
+                    resource, action, success, details, risk_score
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows,
+            )
+            self._conn.commit()
+
     def add_log(self, event: dict[str, Any]) -> int:
         with self._lock:
             cur = self._conn.execute(
