@@ -1,141 +1,97 @@
 from __future__ import annotations
-import heapq
-import threading
-import time
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Callable, Dict, List, Optional, Tuple
+import threading
+import time
+import uuid
+from typing import Any, Callable, Dict, List, Optional
 class DeviceType(str, Enum):
     DISK = "DISK"
-    PRINTER = "PRINTER"
     NET = "NET"
+    PRINTER = "PRINTER"
     CONSOLE = "CONSOLE"
-class DeviceState(str, Enum):
-    IDLE = "IDLE"
-    BUSY = "BUSY"
-    ERROR = "ERROR"
 class RequestStatus(str, Enum):
-    SUBMITTED = "SUBMITTED"
     QUEUED = "QUEUED"
-    IN_PROGRESS = "IN_PROGRESS"
+    RUNNING = "RUNNING"
     COMPLETED = "COMPLETED"
     FAILED = "FAILED"
-    PREFETCHED = "PREFETCHED"
 @dataclass
 class IORequest:
-    request_id: int
     pid: int
     device_id: str
-    op_type: str  # "READ" or "WRITE"
+    op_type: str
     size_kb: int
-    priority: int = 5  # 1 (highest priority) to 10 (lowest priority)
+    priority: int = 5
     block_id: Optional[int] = None
-    arrival_time: float = field(default_factory=time.perf_counter)
-    start_time: Optional[float] = None
-    end_time: Optional[float] = None
-    status: RequestStatus = RequestStatus.SUBMITTED
+    request_id: str = field(default_factory=lambda: uuid.uuid4().hex[:10])
+    status: str = RequestStatus.QUEUED.value
     error_msg: Optional[str] = None
+    created_at: float = field(default_factory=time.monotonic)
+    started_at: Optional[float] = None
+    finished_at: Optional[float] = None
     is_prefetch: bool = False
-    callback: Optional[Callable[[IORequest], None]] = field(default=None, repr=False)
+    callback: Optional[Callable[["IORequest"], None]] = field(default=None, repr=False)
     done_event: threading.Event = field(default_factory=threading.Event, repr=False)
-    def __post_init__(self) -> None:
-        self.op_type = self.op_type.upper().strip()
     @property
-    def wait_time_ms(self) -> float:
-        if self.start_time is None:
-            return 0.0
-        return max(0.0, (self.start_time - self.arrival_time) * 1000.0)
+    def wait_ms(self) -> float:
+        end = self.started_at if self.started_at is not None else time.monotonic()
+        return max(0.0, (end - self.created_at) * 1000.0)
     @property
-    def service_time_ms(self) -> float:
-        if self.start_time is None or self.end_time is None:
+    def turnaround_ms(self) -> float:
+        if self.finished_at is None:
             return 0.0
-        return max(0.0, (self.end_time - self.start_time) * 1000.0)
-    @property
-    def turnaround_time_ms(self) -> float:
-        if self.end_time is None:
-            return 0.0
-        return max(0.0, (self.end_time - self.arrival_time) * 1000.0)
-    def mark_started(self, now: Optional[float] = None) -> None:
-        self.start_time = time.perf_counter() if now is None else now
-        self.status = RequestStatus.IN_PROGRESS
-    def mark_completed(self, now: Optional[float] = None) -> None:
-        self.end_time = time.perf_counter() if now is None else now
-        self.status = RequestStatus.COMPLETED
-        self.done_event.set()
-        if self.callback:
-            self.callback(self)
-    def mark_failed(self, reason: str, now: Optional[float] = None) -> None:
-        self.end_time = time.perf_counter() if now is None else now
-        self.status = RequestStatus.FAILED
-        self.error_msg = reason
-        self.done_event.set()
-        if self.callback:
-            self.callback(self)
-    def to_dict(self) -> Dict[str, Any]:
-        return {
-            "request_id": self.request_id,
-            "pid": self.pid,
-            "device_id": self.device_id,
-            "op_type": self.op_type,
-            "size_kb": self.size_kb,
-            "block_id": self.block_id,
-            "priority": self.priority,
-            "status": self.status.value,
-            "is_prefetch": self.is_prefetch,
-            "wait_time_ms": round(self.wait_time_ms, 2),
-            "service_time_ms": round(self.service_time_ms, 2),
-            "turnaround_time_ms": round(self.turnaround_time_ms, 2),
-            "error_msg": self.error_msg,
-        }
+        return max(0.0, (self.finished_at - self.created_at) * 1000.0)
 @dataclass
-class VirtualDevice:
+class DeviceConfig:
     device_id: str
     device_type: DeviceType
-    base_latency_sec: float = 0.005
-    kb_per_sec: float = 10000.0
+    base_latency_sec: float = 0.004
+    kb_per_sec: float = 14000.0
     write_multiplier: float = 1.35
-    state: DeviceState = DeviceState.IDLE
-    active_request: Optional[IORequest] = None
+    max_queue_size: int = 32
+    schedule_policy: str = "AI"  # "FCFS", "SSTF", "AI"
+@dataclass
+class DeviceRuntime:
+    config: DeviceConfig
+    lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    queue: List[IORequest] = field(default_factory=list)
+    faulted: bool = False
+    state: str = "IDLE"  # "IDLE", "BUSY", "FAULTED"
+    active_request_id: Optional[str] = None
     last_block_id: Optional[int] = None
-    # Min-heap entries: (dispatch_score, request_id, IORequest)
-    queue: List[Tuple[float, int, IORequest]] = field(default_factory=list)
     completed_count: int = 0
     failed_count: int = 0
+    prefetch_completed_count: int = 0
     total_busy_sec: float = 0.0
-    cond: threading.Condition = field(default_factory=threading.Condition, repr=False)
-    worker_thread: Optional[threading.Thread] = field(default=None, repr=False)
-    running: bool = True
-    def enqueue_locked(self, score: float, req: IORequest) -> None:
-        req.status = RequestStatus.QUEUED
-        heapq.heappush(self.queue, (score, req.request_id, req))
-    def dequeue_locked(self) -> Optional[IORequest]:
-        if not self.queue:
-            return None
-        _, _, req = heapq.heappop(self.queue)
-        return req
-    def replace_queue_locked(self, items: List[Tuple[float, int, IORequest]]) -> None:
-        heapq.heapify(items)
-        self.queue = items
-    def queue_length_locked(self) -> int:
-        return len(self.queue)
-    def utilization_pct(self, elapsed_sec: float) -> float:
-        if elapsed_sec <= 0:
+    wait_samples_ms: List[float] = field(default_factory=list)
+    turnaround_samples_ms: List[float] = field(default_factory=list)
+    created_at: float = field(default_factory=time.monotonic)
+    def record_wait(self, wait_ms: float) -> None:
+        self.wait_samples_ms.append(wait_ms)
+        if len(self.wait_samples_ms) > 256:
+            del self.wait_samples_ms[:128]
+    def record_turnaround(self, turnaround_ms: float) -> None:
+        self.turnaround_samples_ms.append(turnaround_ms)
+        if len(self.turnaround_samples_ms) > 256:
+            del self.turnaround_samples_ms[:128]
+    @property
+    def avg_wait_ms(self) -> float:
+        if not self.wait_samples_ms:
             return 0.0
-        return min(100.0, (self.total_busy_sec / elapsed_sec) * 100.0)
-    def to_status_dict(self, elapsed_sec: float) -> Dict[str, Any]:
-        with self.cond:
-            active_id = self.active_request.request_id if self.active_request else None
-            q_len = len(self.queue)
-            state_val = self.state.value
-            completed = self.completed_count
-            failed = self.failed_count
+        return sum(self.wait_samples_ms) / len(self.wait_samples_ms)
+    def to_dict(self) -> Dict[str, Any]:
+        elapsed = max(1e-6, time.monotonic() - self.created_at)
+        util_pct = min(100.0, (self.total_busy_sec / elapsed) * 100.0)
         return {
-            "device_id": self.device_id,
-            "device_type": self.device_type.value,
-            "state": state_val,
-            "queue_len": q_len,
-            "active_request_id": active_id,
-            "completed_count": completed,
-            "failed_count": failed,
-            "utilization_pct": round(self.utilization_pct(elapsed_sec), 1),
+            "device_id": self.config.device_id,
+            "device_type": self.config.device_type.value,
+            "state": "FAULTED" if self.faulted else self.state,
+            "policy": self.config.schedule_policy,
+            "queue_len": len(self.queue),
+            "max_queue_size": self.config.max_queue_size,
+            "active_request_id": self.active_request_id,
+            "completed_count": self.completed_count,
+            "failed_count": self.failed_count,
+            "avg_wait_ms": round(self.avg_wait_ms, 2),
+            "utilization_pct": round(util_pct, 1),
         }

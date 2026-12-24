@@ -10,7 +10,10 @@ Supports:
 
 from __future__ import annotations
 
+import posixpath
 import re
+
+MAX_RESOURCE_LENGTH = 256
 
 VALID_ROLES: dict[str, int] = {
     "guest": 1,
@@ -75,11 +78,30 @@ ADMIN_ONLY_KERNEL_ACTIONS: dict[str, set[str]] = {
 
 
 def normalize_resource_path(resource: str) -> str:
-    """Normalize virtual file paths and resource names consistently."""
+    """Normalize virtual file paths and resource names consistently.
+
+    Resolves '..' and '.' segments on absolute paths to prevent path-traversal
+    tricks (e.g., '/home/x/../../system/config.sys' -> '/system/config.sys').
+    """
     if not isinstance(resource, str) or not resource.strip():
-        raise ValueError("Resource identifier must be a non-empty string.")
+        raise ValueError("Please enter a valid resource name or path.")
+    if "\x00" in resource:
+        raise ValueError("Resource names cannot contain null characters.")
     cleaned = resource.strip().replace("\\", "/")
-    # Collapse duplicate slashes while preserving leading slash for paths
+    if len(cleaned) > MAX_RESOURCE_LENGTH:
+        raise ValueError(f"Resource name is too long (maximum {MAX_RESOURCE_LENGTH} characters).")
+
+    if cleaned.startswith("/"):
+        norm = posixpath.normpath(cleaned)
+        # Collapse POSIX '//' edge case to single leading slash
+        if norm.startswith("//"):
+            norm = "/" + norm.lstrip("/")
+        if len(norm) > 1 and norm.endswith("/"):
+            norm = norm[:-1]
+        return norm
+
+    if ".." in cleaned.split("/"):
+        raise ValueError("Relative path navigation ('..') is not allowed in resource names.")
     while "//" in cleaned:
         cleaned = cleaned.replace("//", "/")
     if len(cleaned) > 1 and cleaned.endswith("/"):

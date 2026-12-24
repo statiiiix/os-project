@@ -27,7 +27,6 @@ def build_mixed_burst_workload(seed: int = 42) -> List[WorkloadItem]:
     for idx in range(28):
         pid = rng.choice(pids)
         if idx % 4 == 0:
-            # Heavy write burst
             items.append(
                 WorkloadItem(
                     pid=pid,
@@ -40,7 +39,6 @@ def build_mixed_burst_workload(seed: int = 42) -> List[WorkloadItem]:
                 )
             )
         elif idx % 5 == 0:
-            # Network transfer
             items.append(
                 WorkloadItem(
                     pid=pid,
@@ -53,7 +51,6 @@ def build_mixed_burst_workload(seed: int = 42) -> List[WorkloadItem]:
                 )
             )
         else:
-            # Interactive / urgent smaller disk read
             items.append(
                 WorkloadItem(
                     pid=pid,
@@ -112,7 +109,6 @@ def run_scenario(
 ) -> Dict[str, object]:
     mgr = _create_manager(mode=mode, enable_prefetch=enable_prefetch)
     caller_threads: List[threading.Thread] = []
-
     def _submit_one(item: WorkloadItem) -> None:
         mgr.submit_io(
             pid=item.pid,
@@ -128,7 +124,6 @@ def run_scenario(
         if item.pre_submit_sleep_sec > 0:
             time.sleep(item.pre_submit_sleep_sec)
         if inject_fault_midway and i == len(workload) // 2:
-            # Briefly fault net0 and recover it to test fault resilience
             mgr.set_device_fault("net0", True)
             time.sleep(0.015)
             mgr.set_device_fault("net0", False)
@@ -137,7 +132,6 @@ def run_scenario(
         caller_threads.append(t)
     for t in caller_threads:
         t.join()
-    # Give any background prefetch requests a brief moment to settle
     time.sleep(0.03)
     elapsed_wall = max(1e-6, time.perf_counter() - start_wall)
     metrics = mgr.get_metrics_snapshot()
@@ -159,16 +153,16 @@ def _pct_delta(baseline: float, ai_val: float, lower_is_better: bool = True) -> 
         return "n/a"
     diff_pct = ((ai_val - baseline) / baseline) * 100.0
     if lower_is_better:
-        # Negative diff_pct means lower latency (improvement)
-        improvement = -diff_pct
-        sign = "+" if improvement >= 0 else ""
-        return f"{sign}{improvement:.1f}% faster"
-    else:
-        sign = "+" if diff_pct >= 0 else ""
-        return f"{sign}{diff_pct:.1f}%"
-def print_comparison(scenario_name: str, fcfs_res: Dict[str, object], ai_res: Dict[str, object]) -> None:
+        if diff_pct <= 0:
+            return f"+{-diff_pct:.1f}% faster"
+        return f"+{diff_pct:.1f}% slower"
+    sign = "+" if diff_pct >= 0 else ""
+    return f"{sign}{diff_pct:.1f}%"
+def print_comparison(
+    scenario_name: str, fcfs_res: Dict[str, object], ai_res: Dict[str, object]
+) -> None:
     fm = fcfs_res["metrics"]  # type: ignore[index]
-    am = ai_res["metrics"]    # type: ignore[index]
+    am = ai_res["metrics"]  # type: ignore[index]
     print(f"\n=== Scenario: {scenario_name} ===")
     print(f"{'Metric':<24} {'FCFS':<16} {'AI-Adaptive':<16} {'Delta'}")
     print("-" * 76)
@@ -192,9 +186,17 @@ def print_comparison(scenario_name: str, fcfs_res: Dict[str, object], ai_res: Di
     )
 if __name__ == "__main__":
     mixed_wl = build_mixed_burst_workload(seed=42)
-    fcfs_mixed = run_scenario("Mixed Burst + Fault Test", "FCFS", mixed_wl, enable_prefetch=False, inject_fault_midway=True)
-    ai_mixed = run_scenario("Mixed Burst + Fault Test", "AI", mixed_wl, enable_prefetch=True, inject_fault_midway=True)
+    fcfs_mixed = run_scenario(
+        "Mixed Burst + Fault Test", "FCFS", mixed_wl, enable_prefetch=False, inject_fault_midway=True
+    )
+    ai_mixed = run_scenario(
+        "Mixed Burst + Fault Test", "AI", mixed_wl, enable_prefetch=True, inject_fault_midway=True
+    )
     print_comparison("Mixed Burst + Fault Test", fcfs_mixed, ai_mixed)
+    print(
+        "Note: AI favours small, high-priority requests, which lowers average wait, "
+        "but large writes may wait longer. AI also runs with prefetch, which adds disk load."
+    )
     seq_wl = build_sequential_read_workload()
     fcfs_seq = run_scenario("Sequential Read Stream", "FCFS", seq_wl, enable_prefetch=False)
     ai_seq = run_scenario("Sequential Read Stream", "AI", seq_wl, enable_prefetch=True)

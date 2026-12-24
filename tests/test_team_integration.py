@@ -14,7 +14,7 @@ from gui.core import Console  # noqa: E402
 
 PASSWORD = "Str0ng!Pass#77"
 # These bring their own titles and help, through console.describe. Their text is not in gui/catalog.py.
-DESCRIBE_THEMSELVES = {"cpu_scheduling_ipc", "file_management", "process_sync_ai"}
+DESCRIBE_THEMSELVES = {"cpu_scheduling_ipc", "file_management", "process_sync_ai", "security"}
 
 
 class TeamIntegrationTests(unittest.TestCase):
@@ -139,7 +139,10 @@ class TeamIntegrationTests(unittest.TestCase):
         self.assertNotIn("{", users)
 
     def test_every_panel_works_and_its_buttons_exist(self):
-        self.assertEqual(set(self.console.panels), {"CPUs", "Apps running", "My files", "Files", "Locks", "AI monitor"})
+        self.assertEqual(
+            set(self.console.panels),
+            {"CPUs", "Apps running", "My files", "Files", "Locks", "AI monitor", "Security"},
+        )
         for username, password in (("admin", "Admin@123"), ("student", PASSWORD)):
             self.login(username, password)
             self.run_line('launch "Text editor" 2')
@@ -152,9 +155,17 @@ class TeamIntegrationTests(unittest.TestCase):
                         fields = {field.name for field in self.console.commands[command].fields}
                         self.assertLessEqual(set(values), fields, title)
             self.run_line("killall")
-            events = self.console.feeds[0](self.console.session_id, 0)
+            events = [e for feed in self.console.feeds for e in feed(self.console.session_id, 0)]
             self.assertTrue(any("Text editor" in event["text"] for event in events))
             self.console.invoke("logout", {})
+
+    def test_password_attack_button_locks_test_user_only(self):
+        self.login("student", PASSWORD)
+        result = self.run_line("password_attack")
+        self.assertIn("sara", result)
+        self.assertIn("locked", result.lower())
+        # Caller session stays alive
+        self.assertIn("student", self.run_line("whoami"))
 
     def test_apps_take_turns_on_one_file(self):
         self.login("student", PASSWORD)
