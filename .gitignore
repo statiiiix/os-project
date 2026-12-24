@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.DS_Store
+# Created again on every computer
+os_storage/
+os_security.db*
+# Made while installing or building the app
+.venv/
+build/
+dist/

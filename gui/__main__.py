@@ -5,6 +5,20 @@ import importlib
 from .core import Console
 
 
+class NoWindow(Exception):
+    pass
+
+
+def show_window(console, title):
+    try:
+        from .gui import open_window
+    except ModuleNotFoundError as error:
+        if (error.name or "").split(".")[0] != "PySide6":
+            raise
+        raise NoWindow("The window needs Qt. Install it with:  python3 -m pip install -r requirements.txt") from None
+    open_window(console, title)
+
+
 def terminal(console, title):
     print(f"{title}\nType help for services, gui to open the window, or exit to quit.")
     while True:
@@ -13,8 +27,7 @@ def terminal(console, title):
             if line == "exit":
                 return
             if line == "gui":
-                from .gui import open_window
-                open_window(console, title)
+                show_window(console, title)
             else:
                 print(console.line(line, lambda label: getpass.getpass(f"{label}: ")))
         except EOFError:
@@ -51,8 +64,9 @@ def main():
         if args.view == "cli":
             terminal(console, title)
         else:
-            from .gui import open_window
-            open_window(console, title)
+            show_window(console, title)
+    except NoWindow as error:
+        parser.exit(2, f"{error}\n")
     finally:
         if console.session_id is not None:
             try:

@@ -16,7 +16,12 @@ from security_service import (
     assess_password_strength,
 )
 from security_service.password_utils import hash_password, verify_password
-from security_service.permissions import normalize_permissions, permissions_to_octal
+from security_service.permissions import (
+    ACTION_TO_BIT,
+    ADMIN_ONLY_KERNEL_ACTIONS,
+    normalize_permissions,
+    permissions_to_octal,
+)
 
 
 class TestPasswordAndPermissionsUtils(unittest.TestCase):
@@ -190,6 +195,27 @@ class TestSecurityServiceCore(unittest.TestCase):
             self.sec.sys_check_permission(user_sid, "printer0", "reset")
         self.assertTrue(self.sec.sys_check_permission(self.admin_sess, "printer0", "reset"))
 
+    def test_all_admin_kernel_actions_are_valid(self) -> None:
+        self.sec.sys_create_user(self.admin_sess, "user1", "Usr@Pass1", role="user")
+        user_sid = self.sec.sys_login("user1", "Usr@Pass1")["session_id"]
+
+        for subsystem, actions in ADMIN_ONLY_KERNEL_ACTIONS.items():
+            for action in actions:
+                self.assertIn(
+                    action,
+                    ACTION_TO_BIT,
+                    f"Action '{action}' in subsystem '{subsystem}' missing from ACTION_TO_BIT.",
+                )
+                self.assertTrue(self.sec.sys_check_permission(self.admin_sess, subsystem, action))
+                with self.assertRaises(PermissionDeniedError):
+                    self.sec.sys_check_permission(user_sid, subsystem, action)
+
+        # Explicitly check unregistered device lock/unlock guards
+        for dev_action in ("lock", "unlock"):
+            self.assertTrue(self.sec.sys_check_permission(self.admin_sess, "printer0", dev_action))
+            with self.assertRaises(PermissionDeniedError):
+                self.sec.sys_check_permission(user_sid, "printer0", dev_action)
+
     def test_session_inactivity_expiration(self) -> None:
         short_sec = SecurityService(
             db_path=":memory:",
@@ -303,6 +329,120 @@ class TestMultithreadingAndAIMonitor(unittest.TestCase):
             # Audit logs should contain AI_ANOMALY_ALERT
             ai_logs = sec.sys_get_security_logs(admin_sid, event_type="AI_ANOMALY_ALERT")
             self.assertGreaterEqual(len(ai_logs), 1)
+        finally:
+            sec.shutdown()
+
+    def test_ai_monitor_ignores_successful_folder_copy_burst_aya(self) -> None:
+        sec = SecurityService(
+            db_path=":memory:",
+            bcrypt_rounds=4,
+            start_monitor=True,
+            enable_ai_monitor=True,
+            ai_auto_lock=True,
+        )
+        try:
+            admin_sid = sec.sys_login("admin", "Admin@123")["session_id"]
+            sec.sys_create_user(admin_sid, "aya", "Aya@2026!", role="user")
+            aya_sid = sec.sys_login("aya", "Aya@2026!")["session_id"]
+
+            # Simulate copying 15 files rapidly as both admin and Aya (45+ successful events each)
+            for i in range(15):
+                src_a = f"/shared/src_{i}.txt"
+                dst_a = f"/shared/dst_{i}.txt"
+                sec.sys_check_permission(admin_sid, src_a, "read")
+                sec.sys_check_permission(admin_sid, dst_a, "create")
+                sec.sys_register_resource(admin_sid, dst_a, permissions="755")
+
+                src_u = f"/home/aya/src_{i}.txt"
+                dst_u = f"/home/aya/dst_{i}.txt"
+                sec.sys_check_permission(aya_sid, src_u, "read")
+                sec.sys_check_permission(aya_sid, dst_u, "create")
+                sec.sys_register_resource(aya_sid, dst_u, permissions="750")
+
+            time.sleep(0.4)
+            self.assertEqual(sec._ai_monitor.get_alerts(), [])
+            self.assertEqual(sec.sys_get_current_user(admin_sid)["username"], "admin")
+            self.assertEqual(sec.sys_get_current_user(aya_sid)["username"], "aya")
+            users = {u["username"]: u for u in sec.sys_list_users(admin_sid)}
+            self.assertFalse(users["admin"]["is_locked"])
+            self.assertFalse(users["aya"]["is_locked"])
+        finally:
+            sec.shutdown()
+
+    def test_ai_monitor_tolerates_normal_permission_denials_in_demo(self) -> None:
+        sec = SecurityService(
+            db_path=":memory:",
+            bcrypt_rounds=4,
+            start_monitor=True,
+            enable_ai_monitor=True,
+            ai_auto_lock=True,
+        )
+        try:
+            admin_sid = sec.sys_login("admin", "Admin@123")["session_id"]
+            sec.sys_create_user(admin_sid, "student", "Stud@1234", role="user")
+            student_sid = sec.sys_login("student", "Stud@1234")["session_id"]
+
+            # 3 occasional permission-denied mistakes within 1 second should NOT kick user out
+            for target, act in [
+                ("/system/config.sys", "write"),
+                ("process", "kill"),
+                ("memory", "clear"),
+            ]:
+                with self.assertRaises(PermissionDeniedError):
+                    sec.sys_check_permission(student_sid, target, act)
+
+            time.sleep(0.4)
+            self.assertEqual(sec._ai_monitor.get_alerts(), [])
+            self.assertEqual(sec.sys_get_current_user(student_sid)["username"], "student")
+            users = {u["username"]: u for u in sec.sys_list_users(admin_sid)}
+            self.assertFalse(users["student"]["is_locked"])
+        finally:
+            sec.shutdown()
+
+    def test_ai_monitor_auto_lock_false_keeps_session_alive(self) -> None:
+        sec = SecurityService(
+            db_path=":memory:",
+            bcrypt_rounds=4,
+            max_failed_attempts=10,
+            lockout_duration_sec=60.0,
+            start_monitor=True,
+            enable_ai_monitor=True,
+            ai_auto_lock=False,
+        )
+        try:
+            admin_sid = sec.sys_login("admin", "Admin@123")["session_id"]
+            sec.sys_create_user(admin_sid, "probe", "Probe@123", role="user")
+            probe_sid = sec.sys_login("probe", "Probe@123")["session_id"]
+
+            restricted_targets = [
+                ("/system/kernel.cfg", "write"),
+                ("/system/shadow.db", "delete"),
+                ("process", "kill"),
+                ("memory", "clear"),
+                ("disk0", "reset"),
+                ("/system/boot.ini", "write"),
+            ]
+            for target, act in restricted_targets:
+                with self.assertRaises(PermissionDeniedError):
+                    sec.sys_check_permission(probe_sid, target, act)
+
+            deadline = time.time() + 3.0
+            alerts = []
+            while time.time() < deadline:
+                alerts = sec._ai_monitor.get_alerts()
+                if alerts:
+                    break
+                time.sleep(0.05)
+
+            self.assertGreaterEqual(len(alerts), 1, "AI alert should still be logged.")
+            # Alert-only mode: session must stay alive and account must NOT be locked
+            self.assertEqual(sec.sys_get_current_user(probe_sid)["username"], "probe")
+            users = {u["username"]: u for u in sec.sys_list_users(admin_sid)}
+            self.assertFalse(users["probe"]["is_locked"])
+            ai_logs = sec.sys_get_security_logs(admin_sid, event_type="AI_ANOMALY_ALERT")
+            self.assertGreaterEqual(len(ai_logs), 1)
+            self.assertIn("revoked=False", ai_logs[0]["details"])
+            self.assertIn("locked=False", ai_logs[0]["details"])
         finally:
             sec.shutdown()
 

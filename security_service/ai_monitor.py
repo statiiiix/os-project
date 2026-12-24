@@ -170,23 +170,27 @@ class NumpyIsolationForest:
 def generate_synthetic_normal_data(n_samples: int = 600, seed: int = 42) -> np.ndarray:
     """Generate realistic normal OS security behavior windows for model training.
 
-    Feature vector (5 features):
-      0: failed_logins_60s       (typically 0, occasionally 1)
-      1: denied_actions_60s      (typically 0, occasionally 1)
-      2: event_rate_10s          (typically 1..4 events)
-      3: distinct_resources_60s  (typically 0..4 resources)
-      4: failure_ratio_60s       (typically 0.0..0.25)
+    Feature vector (5 features, counting ONLY failed/denied events for bursts):
+      0: failed_logins_60s              (typically 0..2)
+      1: denied_actions_60s             (typically 0..2)
+      2: failed_rate_10s                (typically 0..2 failed/denied events)
+      3: distinct_denied_resources_60s  (typically 0..2 distinct denied resources)
+      4: failure_ratio_60s              (typically 0.0..0.50)
     """
     rng = np.random.default_rng(seed)
-    failed_logins = rng.choice([0, 0, 0, 0, 0, 1], size=n_samples)
-    denied_actions = rng.choice([0, 0, 0, 0, 1], size=n_samples)
-    event_rate_10s = rng.integers(1, 5, size=n_samples)
-    distinct_resources = rng.integers(0, 5, size=n_samples)
-    total_est = np.maximum(1, event_rate_10s + rng.integers(1, 6, size=n_samples))
-    failure_ratio = np.clip((failed_logins + denied_actions) / total_est, 0.0, 0.35)
+    failed_logins = rng.choice([0, 0, 0, 0, 0, 1, 1, 2], size=n_samples)
+    denied_actions = rng.choice([0, 0, 0, 0, 1, 1, 2], size=n_samples)
+    failed_rate_10s = np.minimum(
+        failed_logins + denied_actions, rng.integers(0, 3, size=n_samples)
+    )
+    distinct_denied_res = np.minimum(denied_actions, rng.integers(0, 3, size=n_samples))
+    total_est = np.maximum(
+        1, failed_logins + denied_actions + rng.integers(2, 12, size=n_samples)
+    )
+    failure_ratio = np.clip((failed_logins + denied_actions) / total_est, 0.0, 0.50)
 
     return np.column_stack(
-        [failed_logins, denied_actions, event_rate_10s, distinct_resources, failure_ratio]
+        [failed_logins, denied_actions, failed_rate_10s, distinct_denied_res, failure_ratio]
     ).astype(float)
 
 
@@ -196,8 +200,8 @@ class SecurityAnomalyDetector:
     FEATURE_NAMES = [
         "failed_logins_60s",
         "denied_actions_60s",
-        "event_rate_10s",
-        "distinct_resources_60s",
+        "failed_rate_10s",
+        "distinct_denied_resources_60s",
         "failure_ratio_60s",
     ]
 
@@ -280,19 +284,25 @@ class SecurityAnomalyDetector:
         normal_X = generate_synthetic_normal_data(n_samples=100, seed=seed)
 
         # 50 brute-force attack windows (rapid failed logins)
-        bf_failed = rng.integers(3, 12, size=50)
-        bf_denied = rng.integers(0, 2, size=50)
-        bf_rate = np.maximum(bf_failed, rng.integers(4, 15, size=50))
-        bf_res = rng.integers(0, 2, size=50)
-        bf_ratio = np.clip((bf_failed + bf_denied) / np.maximum(1, bf_rate), 0.65, 1.0)
+        bf_failed = rng.integers(4, 13, size=50)
+        bf_denied = rng.integers(0, 3, size=50)
+        bf_rate = np.minimum(
+            bf_failed + bf_denied,
+            np.maximum(bf_failed, rng.integers(4, 14, size=50)),
+        )
+        bf_res = rng.integers(0, 3, size=50)
+        bf_ratio = np.clip((bf_failed + bf_denied) / np.maximum(1, bf_rate), 0.70, 1.0)
         brute_force_X = np.column_stack([bf_failed, bf_denied, bf_rate, bf_res, bf_ratio])
 
         # 50 privilege-escalation / unauthorized scan windows (rapid Access Denied)
-        pe_failed = rng.integers(0, 2, size=50)
-        pe_denied = rng.integers(4, 15, size=50)
-        pe_rate = np.maximum(pe_denied, rng.integers(5, 18, size=50))
-        pe_res = rng.integers(4, 12, size=50)
-        pe_ratio = np.clip((pe_failed + pe_denied) / np.maximum(1, pe_rate), 0.55, 1.0)
+        pe_failed = rng.integers(0, 3, size=50)
+        pe_denied = rng.integers(4, 16, size=50)
+        pe_rate = np.minimum(
+            pe_failed + pe_denied,
+            np.maximum(pe_denied, rng.integers(4, 16, size=50)),
+        )
+        pe_res = rng.integers(4, 13, size=50)
+        pe_ratio = np.clip((pe_failed + pe_denied) / np.maximum(1, pe_rate), 0.60, 1.0)
         priv_esc_X = np.column_stack([pe_failed, pe_denied, pe_rate, pe_res, pe_ratio])
 
         attack_X = np.vstack([brute_force_X, priv_esc_X])
@@ -343,18 +353,21 @@ class AISecurityMonitor:
         *,
         detector: SecurityAnomalyDetector | None = None,
         auto_lock: bool = True,
+        auto_revoke: bool | None = None,
         window_sec: float = 60.0,
         alert_cooldown_sec: float = 15.0,
-        min_events_before_check: int = 3,
+        min_failed_events: int = 4,
     ) -> None:
         self._security = security_service
         self.detector = detector if detector is not None else SecurityAnomalyDetector().fit_default()
         self.auto_lock = auto_lock
+        self.auto_revoke = auto_lock if auto_revoke is None else bool(auto_revoke)
         self.window_sec = window_sec
         self.alert_cooldown_sec = alert_cooldown_sec
-        self.min_events_before_check = min_events_before_check
+        self.min_failed_events = min_failed_events
 
-        self._user_windows: dict[str, deque[dict[str, Any]]] = {}
+        self._user_failures: dict[str, deque[dict[str, Any]]] = {}
+        self._user_total_ts: dict[str, deque[float]] = {}
         self._last_alert_time: dict[str, float] = {}
         self._alerts: list[dict[str, Any]] = []
         self._lock = threading.Lock()
@@ -398,32 +411,39 @@ class AISecurityMonitor:
                 logger.exception("AISecurityMonitor error: %s", exc)
 
     def process_event(self, event: dict[str, Any]) -> dict[str, Any] | None:
-        """Analyze one security event and trigger mitigation if anomalous."""
+        """Analyze one security event and trigger mitigation if anomalous.
+
+        Only failed or denied events are counted toward anomaly bursts;
+        successful events (e.g., copying a folder) never trigger alerts or locks
+        and only contribute to the denominator of `failure_ratio_60s`.
+        """
         etype = event.get("event_type", "")
         username = event.get("username")
         if not username or etype in IGNORED_EVENTS:
             return None
 
         now = float(event.get("timestamp", time.time()))
+        cutoff = now - self.window_sec
         with self._lock:
-            win = self._user_windows.setdefault(username, deque())
-            win.append(event)
+            total_ts_win = self._user_total_ts.setdefault(username, deque())
+            total_ts_win.append(now)
+            while total_ts_win and total_ts_win[0] < cutoff:
+                total_ts_win.popleft()
 
-            # Prune events outside the sliding window
-            cutoff = now - self.window_sec
-            while win and float(win[0].get("timestamp", 0.0)) < cutoff:
-                win.popleft()
-
-            if len(win) < self.min_events_before_check:
+            # Successful actions never accumulate failure counts or trigger alerts
+            if event.get("success", True):
                 return None
 
-            features = self._extract_features(win, now)
+            fail_win = self._user_failures.setdefault(username, deque())
+            fail_win.append(event)
+            while fail_win and float(fail_win[0].get("timestamp", 0.0)) < cutoff:
+                fail_win.popleft()
 
-            # Skip low-activity benign windows to avoid false alarms on routine work
-            failed_logins, denied_actions, event_rate_10s, _, _ = features
-            if failed_logins == 0 and denied_actions == 0 and event_rate_10s < 8:
+            # Tolerate occasional benign typos / permission denials during normal use
+            if len(fail_win) < self.min_failed_events:
                 return None
 
+            features = self._extract_features(fail_win, total_ts_win, now)
             is_anomaly, risk_score = self.detector.score_features(features)
             if not is_anomaly:
                 return None
@@ -450,6 +470,7 @@ class AISecurityMonitor:
             reason,
             username=username,
             lock_user=self.auto_lock,
+            revoke_session=self.auto_revoke,
             risk_score=risk_score,
         )
         with self._lock:
@@ -457,31 +478,38 @@ class AISecurityMonitor:
         return alert_record
 
     @staticmethod
-    def _extract_features(window: deque[dict[str, Any]], now: float) -> list[float]:
-        failed_logins = sum(1 for e in window if e.get("event_type") in FAILURE_LOGIN_EVENTS)
-        denied_actions = sum(1 for e in window if e.get("event_type") == "PERMISSION_DENIED")
-        event_rate_10s = sum(1 for e in window if (now - float(e.get("timestamp", 0.0))) <= 10.0)
-        distinct_resources = len({e.get("resource") for e in window if e.get("resource")})
-        failures = sum(1 for e in window if not e.get("success", True))
-        failure_ratio = round(failures / max(1, len(window)), 4)
+    def _extract_features(
+        fail_win: deque[dict[str, Any]],
+        total_ts_win: deque[float],
+        now: float,
+    ) -> list[float]:
+        failed_logins = sum(1 for e in fail_win if e.get("event_type") in FAILURE_LOGIN_EVENTS)
+        denied_actions = sum(1 for e in fail_win if e.get("event_type") == "PERMISSION_DENIED")
+        failed_rate_10s = sum(
+            1 for e in fail_win if (now - float(e.get("timestamp", 0.0))) <= 10.0
+        )
+        distinct_denied_resources = len(
+            {e.get("resource") for e in fail_win if e.get("resource")}
+        )
+        failure_ratio = round(len(fail_win) / max(1, len(total_ts_win)), 4)
         return [
             float(failed_logins),
             float(denied_actions),
-            float(event_rate_10s),
-            float(distinct_resources),
+            float(failed_rate_10s),
+            float(distinct_denied_resources),
             float(failure_ratio),
         ]
 
     @staticmethod
     def _build_reason(features: list[float], risk_score: float) -> str:
-        failed_logins, denied_actions, event_rate_10s, distinct_res, failure_ratio = features
+        failed_logins, denied_actions, failed_rate_10s, distinct_res, failure_ratio = features
         reasons = []
-        if failed_logins >= 3:
+        if failed_logins >= 4:
             reasons.append(f"brute-force pattern ({int(failed_logins)} failed logins/60s)")
-        if denied_actions >= 3:
+        if denied_actions >= 4:
             reasons.append(f"privilege-escalation probe ({int(denied_actions)} denied ops/60s)")
-        if event_rate_10s >= 8:
-            reasons.append(f"abnormal event burst ({int(event_rate_10s)} events/10s)")
+        if failed_rate_10s >= 4:
+            reasons.append(f"rapid failure burst ({int(failed_rate_10s)} failures/10s)")
         if not reasons:
             reasons.append(
                 f"anomalous behavior (failure_ratio={failure_ratio:.2f}, resources={int(distinct_res)})"

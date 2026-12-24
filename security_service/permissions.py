@@ -29,6 +29,7 @@ ACTION_TO_BIT: dict[str, str] = {
     "ls": "r",
     "copy": "r",
     "inspect": "r",
+    "inspect_all": "r",
     "stat": "r",
     # Write / mutate operations
     "write": "w",
@@ -42,6 +43,7 @@ ACTION_TO_BIT: dict[str, str] = {
     "delete": "w",
     "remove": "w",
     "mkdir": "w",
+    "free_all": "w",
     # Execute / system control operations
     "execute": "x",
     "exec": "x",
@@ -54,6 +56,11 @@ ACTION_TO_BIT: dict[str, str] = {
     "unmount": "x",
     "reset": "x",
     "clear": "x",
+    "halt": "x",
+    "reboot": "x",
+    "lock": "x",
+    "unlock": "x",
+    "shutdown": "x",
 }
 
 # Actions on kernel subsystems that require admin unless explicitly delegated

@@ -32,7 +32,7 @@ from typing import Any
 _THIS_DIR = Path(__file__).resolve().parent
 for _candidate in (str(_THIS_DIR), str(_THIS_DIR.parent)):
     if _candidate not in sys.path:
-        sys.path.insert(0, _candidate)
+        sys.path.append(_candidate)
 
 from security_service import (  # noqa: E402
     AccountLockedError,
@@ -296,6 +296,7 @@ def sys_flag_suspicious_session(
     reason: str,
     username: str | None = None,
     lock_user: bool = True,
+    revoke_session: bool | None = None,
     risk_score: float = 1.0,
 ) -> bool:
     """Mitigation callback for Ahmed's AI anomaly module."""
@@ -304,6 +305,7 @@ def sys_flag_suspicious_session(
         reason,
         username=username,
         lock_user=lock_user,
+        revoke_session=revoke_session,
         risk_score=risk_score,
     )
 
