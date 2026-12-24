@@ -609,7 +609,10 @@ class TeamIoBackend:
     def startIo(self, processId, deviceName, ticks, onFinished):
         def requestDone(request):
             onFinished(str(getattr(request.status, "value", request.status)) == "COMPLETED", request.error_msg)
-        io_management.getSharedIoManager().submit_io(pid=processId, device_id=deviceName, op_type="READ", size_kb=64 * ticks, blocking=False, callback=requestDone)
+        ioManager = io_management.getSharedIoManager()
+        if deviceName not in ioManager.devices and deviceName + "0" in ioManager.devices:
+            deviceName += "0"
+        ioManager.submit_io(pid=processId, device_id=deviceName, op_type="READ", size_kb=64 * ticks, blocking=False, callback=requestDone)
 try:
     import io_management
     teamIo = TeamIoBackend() if hasattr(io_management, "getSharedIoManager") else None
