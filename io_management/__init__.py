@@ -17,7 +17,7 @@ def _log_kernel_event(text: str, level: str = "info") -> None:
     kernel = _try_get_kernel()
     if kernel is not None and hasattr(kernel, "logEvent"):
         try:
-            kernel.logEvent(text, level=level)
+            kernel.logEvent(text, level="warning" if level == "warn" else level)   # the dashboard's name for it
         except Exception:
             pass
 def getSharedIoManager() -> IOManager:

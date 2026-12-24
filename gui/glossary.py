@@ -93,7 +93,12 @@ FIELDS = {
     "error_msg": ("Problem", "Why the request failed."),
     "scheduler_mode": ("Scheduler", "How the next request is chosen. FCFS is first come, first served. "
                        "AI picks the order it expects to be fastest."),
-    "mode": ("Scheduler", "FCFS is first come, first served. AI picks the order it expects to be fastest."),
+    "mode": ("Scheduler", "FCFS is first come, first served. SSTF takes the nearest position on the disk. "
+             "AI picks the order it expects to be fastest."),
+    "policy": ("Scheduler", "How this device chooses its next request: FCFS, SSTF or AI."),
+    "max_queue_size": ("Room in line", "The most requests that can wait. More are refused."),
+    "wait_ms": ("Waited (ms)", "Time spent in line before the device started. 1000 ms is one second."),
+    "turnaround_ms": ("Total (ms)", "Waiting and working time together."),
     "faulty": ("Device is broken", "Tick to break the device. Untick and run again to repair it."),
     "foreground_completed_count": ("Asked for", "Completed requests that a user or process asked for."),
     "prefetch_completed_count": ("Read ahead", "Completed requests that the AI started early by itself."),
@@ -123,7 +128,7 @@ CHOICES = {
     "action": ["read", "write", "execute", "create", "delete"],
     "device": ["disk0", "net0", "printer0", "console0"],
     "operation": ["read", "write"],
-    "mode": ["AI", "FCFS"],
+    "mode": ["AI", "SSTF", "FCFS"],
 }
 
 # Values written in capitals in the code, such as IDLE or LOGIN_SUCCESS.

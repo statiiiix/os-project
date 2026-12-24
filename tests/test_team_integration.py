@@ -97,6 +97,38 @@ class TeamIntegrationTests(unittest.TestCase):
         self.run_line("iofault net0 false")
         self.assertIn("Completed", self.run_line("io net0 read 8"))
 
+    def test_io_scheduler_reaches_every_device(self):
+        self.login("admin", "Admin@123")
+        import io_service
+        for mode in ("SSTF", "FCFS", "AI"):
+            self.assertIn(mode, self.run_line(f"iosched {mode}"))
+            self.assertEqual({row["policy"] for row in io_service._manager.get_device_table()}, {mode})
+        with self.assertRaises(ValueError):
+            self.run_line("iosched wrong")
+
+    def finish_app(self, name, copies=1):
+        """Run an app to its end and return the new lines of What's happening."""
+        import cpu_scheduling_ipc as kernel
+        last = max((event["id"] for event in kernel.kernel.events), default=0)
+        self.run_line(f'launch "{name}" {copies}')
+        self.assertTrue(kernel.kernel.waitUntilAllFinished(30), name)
+        return [event for event in kernel.kernel.events if event["id"] > last]
+
+    def test_apps_reach_the_team_devices(self):
+        self.login("student", PASSWORD)
+        for name in ("Text editor", "Web browser", "Print job", "Backup"):
+            events = self.finish_app(name)
+            self.assertFalse([e["text"] for e in events if "I/O error" in e["text"]], name)
+
+    def test_apps_wait_for_memory_and_give_it_back(self):
+        import memory_management
+        self.login("student", PASSWORD)
+        events = self.finish_app("Memory hog", 3)
+        self.assertTrue(any("is waiting: needs 600 KB" in e["text"] for e in events))
+        self.assertTrue(any("got its 600 KB" in e["text"] for e in events))
+        self.finish_app("Forgetful app")
+        self.assertEqual(memory_management.manager.snapshot()["used"], 0)
+
     def test_every_command_has_a_readable_name(self):
         from gui.catalog import TITLES
         self.assertEqual(set(self.commands_in_catalog()) - set(TITLES), set())
@@ -119,8 +151,9 @@ class TeamIntegrationTests(unittest.TestCase):
         from gui.glossary import FIELDS
         self.login("admin", "Admin@123")
         self.console.invoke("io", {"device": "disk0", "operation": "read", "size_kb": "8"})
+        request_id = self.console.result["request_id"]
         for name, values in {"whoami": {}, "seclogs": {}, "users": {}, "lsres": {}, "pwcheck": {"password": "abc"},
-                             "aieval": {}, "simattack": {}, "iodevs": {}, "iostat": {"request_id": "1"},
+                             "aieval": {}, "simattack": {}, "iodevs": {}, "iostat": {"request_id": request_id},
                              "iolog": {}, "iometrics": {}}.items():
             self.console.invoke(name, values)
             result = self.console.result

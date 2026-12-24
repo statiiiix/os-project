@@ -2,7 +2,7 @@
 import sys
 
 # team_services.py loads these by name, so PyInstaller cannot find them by itself.
-SERVICES = ["security", "cpu_scheduling_ipc", "file_management", "io_service", "process_sync_ai", "sync", "sync_panel"]
+SERVICES = ["security", "cpu_scheduling_ipc", "memory_management", "file_management", "io_service", "process_sync_ai", "sync", "sync_panel"]
 
 a = Analysis(
     ["team_os.py"],

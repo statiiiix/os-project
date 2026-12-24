@@ -166,6 +166,15 @@ class SecuritySpy(DemoSecurity):
                 callback({"event_type": event, "username": user, "session_id": "s"})
 
 
+def tearDownModule():
+    """Leave the module as if it was never started, so that the next test file can start it on the real scheduler."""
+    sync_ai._stop()
+    sync_ai.kernel, sync_ai._started, sync_ai._not_connected = REAL_KERNEL, False, ""
+    sync_ai._console = sync_ai._security = None
+    sync_ai.locks, sync_ai.sandbox_apps = sync_ai.LockManager(), sync_ai.SandboxApps()
+    sync_ai.monitor, sync_ai._stopping = sync_ai.AIMonitor(), threading.Event()
+
+
 class Base(unittest.TestCase):
     cpus, preempt = 2, True
 

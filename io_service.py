@@ -9,7 +9,7 @@ Commands:
     iostat <request_id>                             details of one request
     iolog [limit]                                   recent requests
     iometrics                                       waiting and service times
-    iosched <mode>                                  FCFS or AI (admin only)
+    iosched <mode>                                  AI, SSTF or FCFS (admin only)
     iofault <device> <faulty>                       simulate a fault (admin only)
 """
 
@@ -19,7 +19,7 @@ import atexit
 from typing import Any
 
 import io_management
-from io_management import IOManager, RequestStatus
+from io_management import AIScheduler, IOManager, RequestStatus
 
 MAX_SIZE_KB = 10_240      # keeps one command from freezing the shared console
 WAIT_SECONDS = 15.0
@@ -62,13 +62,13 @@ def sys_io_submit(session_id: str, device: str, operation: str, size_kb: int,
         priority=priority, block_id=None if block < 0 else block, timeout=WAIT_SECONDS)
     if request.status == RequestStatus.FAILED:
         raise OSError(request.error_msg)
-    return request.to_dict()
+    return _manager.get_io_status(request.request_id)
 
 
-def sys_io_status(session_id: str, request_id: int) -> dict[str, Any]:
+def sys_io_status(session_id: str, request_id: str) -> dict[str, Any]:
     """Status and timing of one request."""
     _role(session_id)
-    status = _manager.get_io_status(request_id)
+    status = _manager.get_io_status(request_id.strip())
     if status is None:
         raise ValueError(f"No I/O request with id {request_id}.")
     return status
@@ -89,10 +89,13 @@ def sys_io_metrics(session_id: str) -> dict[str, Any]:
 
 
 def sys_io_scheduler(session_id: str, mode: str) -> str:
-    """Switch the scheduler between FCFS and AI. Admin only."""
+    """Choose how every device picks its next request: AI, SSTF or FCFS. Admin only."""
     _require_admin(session_id)
-    _manager.scheduler.set_mode(mode)
-    return f"I/O scheduler is now {_manager.scheduler.get_mode()}."
+    mode = mode.strip().upper()
+    if mode not in AIScheduler.VALID_MODES:
+        raise ValueError(f"mode must be one of: {', '.join(AIScheduler.VALID_MODES)}.")
+    _manager.set_all_policies(mode)
+    return f"I/O scheduler is now {mode}."
 
 
 def sys_io_fault(session_id: str, device: str, faulty: bool) -> str:
@@ -109,6 +112,7 @@ def register(console) -> None:
     shared = getattr(io_management, "getSharedIoManager", None)
     if shared is not None:                # the devices that the apps use, so a fault here reaches them
         _manager = shared()
+        io_management.register(console)   # adds the I/O apps to the launcher
     elif _manager is None:
         _manager = IOManager()
         _manager.register_device("disk0", "DISK")
