@@ -96,6 +96,11 @@ def sys_logout(session_id: str) -> str:
     return "Signed out."
 
 
+def sys_get_current_role(session_id: str) -> str:
+    """Fast in-memory role lookup used by Joe's console and teammate services."""
+    return service.sys_get_current_role(session_id)
+
+
 def sys_get_current_user(session_id: str) -> dict[str, Any]:
     """Return active user identity and session details (`whoami`)."""
     info = service.sys_get_current_user(session_id)
@@ -310,20 +315,217 @@ def sys_flag_suspicious_session(
     )
 
 
+def sys_password_attack(session_id: str) -> str:
+    """Try 20 wrong passwords on a test account to show brute-force protection live."""
+    service.sys_get_current_user(session_id)
+    target = "sara"
+    service.ensure_demo_target_user(target)
+
+    wrong_attempts = 0
+    blocked_attempts = 0
+    locked_message = ""
+    for i in range(1, 21):
+        try:
+            service.sys_login(target, f"WrongPass#{i}")
+        except AccountLockedError as exc:
+            if not locked_message:
+                wrong_attempts += 1
+                locked_message = str(exc)
+            else:
+                blocked_attempts += 1
+        except AuthenticationError:
+            wrong_attempts += 1
+
+    if locked_message:
+        return (
+            f"Password attack finished on test account '{target}': "
+            f"{wrong_attempts} wrong passwords were rejected, the account was locked "
+            f"({locked_message}), and the remaining {blocked_attempts} guesses were blocked. "
+            f"Admins can unlock '{target}' from the Security panel."
+        )
+    return f"Password attack finished on test account '{target}': {wrong_attempts} wrong passwords were rejected."
+
+
+def _format_plain_event(event: dict[str, Any]) -> tuple[str, str] | None:
+    """Convert an internal security event dict into (plain_english_text, level)."""
+    etype = event.get("event_type", "")
+    user = event.get("username") or "unknown"
+    resource = event.get("resource") or ""
+    action = event.get("action") or "access"
+    details = str(event.get("details") or "")
+
+    # Skip noisy routine events in the shared "What's happening" timeline
+    if etype in {"PERMISSION_GRANTED", "SYSTEM_INIT"}:
+        return None
+    if resource.startswith("process:") and etype in {"RESOURCE_REGISTERED", "RESOURCE_REMOVED"}:
+        return None
+
+    if etype == "LOGIN_SUCCESS":
+        return f"{user} signed in.", "success"
+    if etype == "LOGOUT":
+        return f"{user} signed out.", "info"
+    if etype == "LOGIN_FAILED":
+        return f"Wrong sign-in attempt for user {user}. {details}".strip(), "warning"
+    if etype == "ACCOUNT_LOCKED":
+        return details or f"Account {user} was locked after too many wrong passwords.", "error"
+    if etype == "LOGIN_BLOCKED_LOCKED":
+        return f"Blocked sign-in for locked user {user}.", "warning"
+    if etype == "ACCOUNT_UNLOCKED":
+        return f"Account {resource or user} was unlocked by {user}.", "success"
+    if etype == "ACCOUNT_AUTO_UNLOCKED":
+        return f"Account {user} unlocked automatically after its lockout timer ended.", "info"
+    if etype == "SESSION_EXPIRED":
+        return f"Session for {user} ended after being idle.", "info"
+    if etype == "PERMISSION_DENIED":
+        target = f" on {resource}" if resource else ""
+        return f"Blocked {user} from '{action}'{target}.", "warning"
+    if etype == "USER_CREATED":
+        return f"{user} created account {resource}.", "info"
+    if etype == "USER_DELETED":
+        return f"{user} deleted account {resource}.", "warning"
+    if etype == "ROLE_CHANGED":
+        return details or f"{user} changed the role of {resource}.", "info"
+    if etype == "PASSWORD_CHANGED":
+        return f"{user} changed their password.", "success"
+    if etype == "PASSWORD_CHANGE_FAILED":
+        return f"{user} entered the wrong current password while changing it.", "warning"
+    if etype == "CHMOD":
+        return f"{user} updated permissions on {resource}.", "info"
+    if etype == "CHOWN":
+        return f"{user} transferred ownership of {resource}.", "info"
+    if etype == "AI_ANOMALY_ALERT":
+        return details or f"AI alert for {user}.", "error"
+    if etype in {"RESOURCE_REGISTERED", "RESOURCE_RENAMED", "RESOURCE_REMOVED"}:
+        return None
+    return details or f"{etype}: {user}", "info"
+
+
+def security_panel(session_id: str) -> list[dict[str, Any]]:
+    """Live Security panel for Joe's Dashboard (admins see all; users see only themselves)."""
+    snap = service.get_security_snapshot(session_id)
+    is_admin = snap["viewer_role"] == "admin"
+    rows: list[dict[str, Any]] = []
+
+    if is_admin:
+        signed_in = ", ".join(
+            f"{s['username']} ({s['role']})" for s in snap["active_sessions"]
+        ) or "None"
+        rows.append({"item": "Signed-in users", "result": signed_in})
+        rows.append({"item": "Protected running apps", "result": str(snap["ephemeral_process_count"])})
+        rows.append({"item": "AI alerts (recent)", "result": str(snap["ai_alerts"])})
+
+        if snap["locked_users"]:
+            for u in snap["locked_users"]:
+                rows.append({
+                    "item": f"Locked: {u['username']}",
+                    "result": f"{u['failed_attempts']} wrong password(s)",
+                    "_actions": [["Unlock", "unlock", {"username": u["username"]}]],
+                })
+        else:
+            rows.append({"item": "Locked accounts", "result": "None"})
+
+        if snap["flagged_users"]:
+            for f in snap["flagged_users"]:
+                rows.append({
+                    "item": f"Flagged: {f['username']}",
+                    "result": f["reason"],
+                })
+        else:
+            rows.append({"item": "Flagged users", "result": "None"})
+    else:
+        me_locked = bool(snap["locked_users"])
+        rows.append({"item": "Account", "result": f"{snap['viewer']} ({snap['viewer_role']})"})
+        rows.append({"item": "Status", "result": "Locked" if me_locked else "Active"})
+        rows.append({"item": "Your AI alerts", "result": str(snap["ai_alerts"])})
+
+    added = 0
+    for ev in snap["recent_events"]:
+        formatted = _format_plain_event(ev)
+        if formatted is None:
+            continue
+        text, _ = formatted
+        rows.append({"item": _fmt_ts(ev["timestamp"]) or "Event", "result": text})
+        added += 1
+        if added >= 5:
+            break
+    if added == 0:
+        rows.append({"item": "Recent events", "result": "No security alerts yet."})
+
+    return rows
+
+
+def security_feed(session_id: str, afterEventId: int = 0) -> list[dict[str, Any]]:
+    """Plain-English security events for the Dashboard's 'What's happening' timeline."""
+    sess = service.peek_session(session_id)
+    is_admin = sess["role"] == "admin"
+    events = service.get_recent_logs_since(after_id=afterEventId, limit=100)
+    out: list[dict[str, Any]] = []
+    for ev in events:
+        if not is_admin and ev.get("username") != sess["username"]:
+            continue
+        formatted = _format_plain_event(ev)
+        if formatted is None:
+            continue
+        text, level = formatted
+        out.append({
+            "id": int(ev["id"]),
+            "time": datetime.datetime.fromtimestamp(ev["timestamp"]).strftime("%H:%M:%S"),
+            "text": text,
+            "level": level,
+        })
+    return out
+
+
 # ======================================================================
 # JOE'S `--services security` PLUGIN HOOK
 # ======================================================================
+def _safe_register(console, name: str, func: Any, *, admin_only: bool = False) -> None:
+    """Register with `admin_only` when the Console supports it."""
+    import inspect
+
+    params = inspect.signature(console.register).parameters
+    if "admin_only" in params:
+        console.register(name, func, admin_only=admin_only)
+    else:
+        console.register(name, func)
+
+
 def register(console) -> None:
-    """Register extended Security & AI commands into Joe's CLI & GUI sidebar."""
-    console.register("users", sys_list_users)
-    console.register("chrole", sys_change_role)
-    console.register("unlock", sys_unlock_user)
-    console.register("mkres", sys_register_resource)
-    console.register("lsres", sys_list_resources)
-    console.register("checkperm", sys_check_permission)
-    console.register("pwcheck", sys_assess_password)
-    console.register("aieval", sys_ai_evaluate)
-    console.register("simattack", sys_simulate_attack)
+    """Register extended Security & AI commands, Dashboard panel, and feed."""
+    _safe_register(console, "users", sys_list_users, admin_only=True)
+    _safe_register(console, "chrole", sys_change_role, admin_only=True)
+    _safe_register(console, "unlock", sys_unlock_user, admin_only=True)
+    _safe_register(console, "mkres", sys_register_resource, admin_only=False)
+    _safe_register(console, "lsres", sys_list_resources, admin_only=False)
+    _safe_register(console, "checkperm", sys_check_permission, admin_only=False)
+    _safe_register(console, "pwcheck", sys_assess_password, admin_only=False)
+    _safe_register(console, "aieval", sys_ai_evaluate, admin_only=False)
+    _safe_register(console, "simattack", sys_simulate_attack, admin_only=False)
+    _safe_register(console, "password_attack", sys_password_attack, admin_only=False)
+
+    if hasattr(console, "describe"):
+        role_choices = ["admin", "user", "guest"]
+        action_choices = ["read", "write", "create", "delete", "execute", "access", "kill", "lock", "unlock", "reset"]
+        console.describe("adduser", "Create user", "Users", "Creates a new account with its own private home folder. For admins.", {"role": role_choices})
+        console.describe("deluser", "Delete user", "Users", "Removes an account and signs that person out. For admins.", confirm="Delete this user?")
+        console.describe("passwd", "Change password", "My account", "Choose a new password for your own account.")
+        console.describe("chmod", "Change permissions", "Permissions", "Changes who may read, write, or open a file or folder. For admins.")
+        console.describe("seclogs", "Security logs", "Security", "Shows recent sign-ins, refusals, lockouts, and AI alerts. For admins.")
+        console.describe("users", "List users", "Users", "Shows every account, its role, and whether it is locked. For admins.")
+        console.describe("chrole", "Change user role", "Users", "Changes what an account is allowed to do. For admins.", {"new_role": role_choices})
+        console.describe("unlock", "Unlock user", "Users", "Unlocks an account that was locked after wrong passwords or an AI alert. For admins.")
+        console.describe("mkres", "Register resource", "Permissions", "Registers a file, folder, or device under your ownership with permissions.")
+        console.describe("lsres", "List permissions", "Permissions", "Shows who owns each saved file, folder, or device, and who may use it.")
+        console.describe("checkperm", "Check permission", "Permissions", "Tests whether you are allowed to do something without actually doing it.", {"action": action_choices})
+        console.describe("pwcheck", "Test password strength", "Security", "Checks how strong a password is without saving it.")
+        console.describe("aieval", "Test AI detector", "Security", "Measures how well the AI spots attacks on 200 simulated cases.")
+        console.describe("simattack", "Simulate attack", "Try to break it", "Tries several restricted actions from your account to show the AI monitor reacting. Sign in as a normal user first.", confirm="Simulate an attack from your account? A normal account may be locked.")
+        console.describe("password_attack", "Password attack", "Try to break it", "Tries 20 wrong passwords on a test account ('sara') and shows how lockout stops it. Never touches admin.", confirm="Run 20 wrong password attempts on test account 'sara'?")
+
+    if hasattr(console, "registerPanel"):
+        console.registerPanel("Security", security_panel)
+    if hasattr(console, "registerFeed"):
+        console.registerFeed(security_feed)
 
 
 __all__ = [
@@ -332,6 +534,7 @@ __all__ = [
     "sys_login",
     "sys_logout",
     "sys_get_current_user",
+    "sys_get_current_role",
     "sys_create_user",
     "sys_delete_user",
     "sys_change_password",
@@ -349,6 +552,9 @@ __all__ = [
     "sys_assess_password",
     "sys_ai_evaluate",
     "sys_simulate_attack",
+    "sys_password_attack",
+    "security_panel",
+    "security_feed",
     "get_event_queue",
     "sys_flag_suspicious_session",
     "SecurityError",
