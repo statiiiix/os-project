@@ -14,7 +14,7 @@ from gui.core import Console  # noqa: E402
 
 PASSWORD = "Str0ng!Pass#77"
 # These bring their own titles and help, through console.describe. Their text is not in gui/catalog.py.
-DESCRIBE_THEMSELVES = {"cpu_scheduling_ipc", "file_management", "process_sync_ai", "security"}
+DESCRIBE_THEMSELVES = {"cpu_scheduling_ipc", "memory_management", "file_management", "process_sync_ai", "security"}
 
 
 class TeamIntegrationTests(unittest.TestCase):
@@ -141,7 +141,7 @@ class TeamIntegrationTests(unittest.TestCase):
     def test_every_panel_works_and_its_buttons_exist(self):
         self.assertEqual(
             set(self.console.panels),
-            {"CPUs", "Apps running", "My files", "Files", "Locks", "AI monitor", "Security"},
+            {"CPUs", "Apps running", "My files", "Files", "Locks", "AI monitor", "Security", "Memory", "Memory map"},
         )
         for username, password in (("admin", "Admin@123"), ("student", PASSWORD)):
             self.login(username, password)

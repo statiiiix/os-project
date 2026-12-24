@@ -9,7 +9,7 @@ is not in the folder yet is skipped, so the system starts while a part is missin
 import importlib
 
 # The scheduler comes right after security, because the parts below give it their steps and apps.
-NAMES = ["security", "cpu_scheduling_ipc", "file_management", "io_service", "process_sync_ai", "sync"]
+NAMES = ["security", "cpu_scheduling_ipc", "memory_management", "file_management", "io_service", "process_sync_ai", "sync"]
 
 
 def load(names):
