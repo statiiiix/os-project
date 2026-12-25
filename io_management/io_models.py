@@ -41,6 +41,28 @@ class IORequest:
         if self.finished_at is None:
             return 0.0
         return max(0.0, (self.finished_at - self.created_at) * 1000.0)
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "request_id": self.request_id,
+            "pid": self.pid,
+            "device_id": self.device_id,
+            "op_type": self.op_type,
+            "operation": self.op_type,
+            "size_kb": self.size_kb,
+            "priority": self.priority,
+            "block_id": self.block_id,
+            "status": self.status.value if hasattr(self.status, "value") else self.status,
+            "error_msg": self.error_msg,
+            "error": self.error_msg,
+            "created_at": self.created_at,
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+            "completed_at": self.finished_at,
+            "wait_ms": round(self.wait_ms, 3),
+            "turnaround_ms": round(self.turnaround_ms, 3),
+            "is_prefetch": self.is_prefetch,
+            "prefetch": self.is_prefetch,
+        }
 @dataclass
 class DeviceConfig:
     device_id: str
@@ -86,9 +108,7 @@ class DeviceRuntime:
             "device_id": self.config.device_id,
             "device_type": self.config.device_type.value,
             "state": "FAULTED" if self.faulted else self.state,
-            "policy": self.config.schedule_policy,
             "queue_len": len(self.queue),
-            "max_queue_size": self.config.max_queue_size,
             "active_request_id": self.active_request_id,
             "completed_count": self.completed_count,
             "failed_count": self.failed_count,

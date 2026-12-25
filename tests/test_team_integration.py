@@ -102,7 +102,7 @@ class TeamIntegrationTests(unittest.TestCase):
         import io_service
         for mode in ("SSTF", "FCFS", "AI"):
             self.assertIn(mode, self.run_line(f"iosched {mode}"))
-            self.assertEqual({row["policy"] for row in io_service._manager.get_device_table()}, {mode})
+            self.assertEqual({device.config.schedule_policy for device in io_service._manager.devices.values()}, {mode})
         with self.assertRaises(ValueError):
             self.run_line("iosched wrong")
 
