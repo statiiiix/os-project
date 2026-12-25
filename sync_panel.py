@@ -12,6 +12,7 @@ from PySide6.QtWidgets import QLineEdit, QPlainTextEdit, QSizePolicy, QSlider, Q
 from gui import theme
 from gui.theme import ACCENT, AMBER, AMBER_SOFT, BLUE, GREEN, GREEN_SOFT, GREY, INK, MUTED, NIGHT, RED, RED_SOFT
 from gui.widgets import Choice, Grid, HelpIcon, Switch, button, card, columns, label, rows, tip
+from process_sync.examples import EXAMPLES, load
 from process_sync.sandbox import (
     BAD, BLOCKED, ENDED, FOREVER, GOOD, INFO, INSTRUCTIONS, SETTINGS, STOPPED, USER, WAIT, Sandbox, short,
 )
@@ -67,6 +68,7 @@ class SyncPanel(QWidget):
         self.logged = 0             # the last event that is on the screen
         self.message_until = 0      # how many ticks a message about the user's input stays
         self.first_values = {}
+        self.example_files = set()  # files that the example on the screen made
         self.result_look = None
         self._build()
         self._pick_start()
@@ -131,6 +133,27 @@ class SyncPanel(QWidget):
         self._button(top, "Run again", self.run_again)
         self._button(top, "Start over", self.start_over)
         page.addLayout(top)
+
+        # Ready-made examples: they fill in the processes, and wait for Run
+        choose = columns(gap=8)
+        choose.addWidget(label("Show me", bold=True))
+        self.example = Choice(["Pick an example"] + [example.name for example in EXAMPLES])
+        self.example.setAccessibleName("Example")
+        self.example.setMinimumWidth(190)
+        self.example.activated.connect(lambda: self._do(self.show_example))
+        choose.addWidget(self.example)
+        self.problem_button = self._button(choose, "The problem", self.show_example)
+        self.fix_button = self._button(choose, "The fix", lambda: self.show_example(fixed=True))
+        choose.addWidget(HelpIcon("Fills in the processes and explains them. Nothing happens until you press Run or "
+                                  "One step. The processes that are here now are removed."))
+        choose.addStretch()
+        page.addLayout(choose)
+        self.lesson = label("", 13, wrap=True)
+        self.lesson.setTextFormat(Qt.TextFormat.RichText)
+        self.lesson.setAccessibleName("Explanation of the example")
+        self.lesson.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
+        page.addWidget(self.lesson)
+        self._explain(None)
 
         # The settings of the OS: they decide what happens to the processes
         settings = columns(gap=2)
@@ -267,6 +290,28 @@ class SyncPanel(QWidget):
             self.result.setText(text)
             self.result.setStyleSheet(f"background: {background}; color: {color}; border-radius: 10px;")
 
+    def show_example(self, fixed=False):
+        """Fill in the processes of the chosen example. The user presses Run."""
+        if self.example.currentIndex() == 0:
+            self._explain(None)
+            return
+        example = EXAMPLES[self.example.currentIndex() - 1]
+        self.pause()
+        self.example_files = load(self.sandbox, example.fixed if fixed else example.problem, self.example_files)
+        self.history.clear()
+        for name, switch in self.switches.items():
+            switch.setChecked(getattr(self.sandbox, name))
+        self._explain(example, fixed)
+
+    def _explain(self, example, fixed=False):
+        self.lesson.setVisible(example is not None)
+        self.problem_button.setVisible(example is not None and fixed)
+        self.fix_button.setVisible(example is not None and not fixed and example.fixed is not None)
+        if example is not None:
+            setup = example.fixed if fixed else example.problem
+            self.lesson.setText(f"<b>{example.name}{', fixed' if fixed else ''}. Press Run and watch:</b> {setup.watch}"
+                                f"<br><b>Why:</b> {setup.why}")
+
     def _pick_start(self):
         """Put a program in the editor. The user can change everything in it."""
         name, program, repeat, self.first_values = STARTS[self.start.currentIndex()]
@@ -324,6 +369,8 @@ class SyncPanel(QWidget):
     def start_over(self):
         self.pause()
         self.sandbox.reset()
+        self.example.setCurrentIndex(0)
+        self._explain(None)
 
     def run_again(self):
         """The same processes and files, with the settings of now."""

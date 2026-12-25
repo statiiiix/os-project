@@ -1,4 +1,5 @@
 """The process sandbox, and its commands in the team console."""
+import os
 import random
 import threading
 import time
@@ -7,7 +8,10 @@ import unittest
 import sync
 from gui.core import Console
 from gui.demo import DemoSecurity
+from process_sync.examples import EXAMPLES, load
 from process_sync.sandbox import BLOCKED, INSTRUCTIONS, Sandbox
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 ADD = "read a.txt; add 5; write a.txt"
 SAFE = "lock a.txt; read a.txt; add 5; write a.txt; unlock a.txt"
@@ -156,6 +160,84 @@ class SandboxTests(unittest.TestCase):
             box.close()
         time.sleep(0.2)
         self.assertLessEqual(threading.active_count(), before)      # every thread has ended
+
+
+# What the sandbox must report when nobody helps: (problem, fix).
+SHOWS = {
+    "Race condition": ("balance.txt says 150 but should say 200", "good"),
+    "One process ignores the lock": ("WORK WAS LOST", "good"),
+    "Deadlock": ("DEADLOCK: P1 → P2 → P1", None),
+    "Forgotten unlock": ("DEADLOCK: P1 → P1", "good"),
+    "Starvation": ("STARVATION: P3", "good"),
+    "Producer and consumer": ("mistake", "good"),
+    "Readers and writers": ("mistake", "good"),
+}
+
+
+class ExampleTests(unittest.TestCase):
+    def setUp(self):
+        self.box = Sandbox()
+        self.addCleanup(self.box.close)
+
+    def verdict_of(self, setup):
+        load(self.box, setup)
+        self.assertEqual({p.state for p in self.box.processes}, {"ready"})      # it waits for Run
+        for _ in range(100):
+            if not self.box.step():
+                break
+        return self.box.verdict()
+
+    def test_every_example_shows_what_it_says(self):
+        self.assertEqual([example.name for example in EXAMPLES], list(SHOWS))
+        for example in EXAMPLES:
+            problem, fixed = SHOWS[example.name]
+            text, kind = self.verdict_of(example.problem)
+            self.assertIn(problem, text)
+            self.assertEqual(kind, "bad", example.name)
+            self.assertEqual(example.fixed is None, fixed is None)
+            if example.fixed:
+                self.assertEqual(self.verdict_of(example.fixed)[1], fixed, example.name)
+
+    def test_an_example_leaves_the_files_of_the_user_alone(self):
+        self.box.set_file("a.txt", "mine")
+        made = load(self.box, EXAMPLES[0].problem)
+        self.assertEqual(made, {"balance.txt"})
+        load(self.box, EXAMPLES[2].problem, made)
+        self.assertNotIn("balance.txt", self.box.files)
+        self.assertEqual(self.box.files["a.txt"], "mine")
+
+    def test_a_fair_lock_is_not_starvation(self):
+        for _ in range(8):
+            self.box.create(SAFE, 0)
+        for _ in range(400):
+            self.box.step()
+            self.assertIsNone(self.box.starving())
+
+    def test_the_page_loads_an_example_and_waits(self):
+        from PySide6.QtWidgets import QApplication
+        from sync_panel import SyncPanel
+        self.app = QApplication.instance() or QApplication([])
+        page = SyncPanel(None, self.box)
+        self.addCleanup(page.deleteLater)
+        self.addCleanup(page.timer.stop)
+        page.sandbox.set_option("recover", True)
+        names = [page.example.itemText(i) for i in range(page.example.count())]
+        page.example.setCurrentIndex(names.index("Race condition"))
+        page._do(page.show_example)
+        self.assertFalse(page.running)
+        self.assertEqual(len(self.box.processes), 2)
+        self.assertIn("Both read 100", page.lesson.text())
+        self.assertTrue(page.fix_button.isVisibleTo(page))
+        page.fix_button.click()
+        self.assertIn("critical section", page.lesson.text())
+        self.assertIn("lock balance.txt", self.box.processes[0].text)
+        page.example.setCurrentIndex(names.index("Deadlock"))
+        page._do(page.show_example)
+        self.assertNotIn("balance.txt", page.history.toPlainText())         # nothing of the last example is left
+        self.assertFalse(page.fix_button.isVisibleTo(page) or page.problem_button.isVisibleTo(page))
+        self.assertFalse(self.box.recover or page.switches["recover"].isChecked())
+        page.start_over()
+        self.assertEqual((page.example.currentIndex(), page.lesson.isVisibleTo(page)), (0, False))
 
 
 class ConsoleTests(unittest.TestCase):

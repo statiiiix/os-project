@@ -26,6 +26,7 @@ READY, RUNNING, BLOCKED, STOPPED = "ready", "running", "blocked", "stopped"
 FINISHED, KILLED, CRASHED = "finished", "killed", "crashed"
 ENDED = (FINISHED, KILLED, CRASHED)
 MOST_PROCESSES = 12
+LONG_WAIT = 8         # starvation: a wait of this many instructions for every process that exists
 FOREVER = 0
 
 # The settings of the OS: attribute of the sandbox, and its name on the screen.
@@ -138,6 +139,7 @@ class Process:
     round: int = 1
     memory: Optional[str] = None
     waits_for: str = ""
+    waits_since: int = 0                # how many instructions were done when it began to wait
     thread: int = 0
     seen: dict[str, int] = field(default_factory=dict)      # file: the version it knows
     origin: str = ""                    # the file that the memory came from
@@ -188,6 +190,7 @@ class Sandbox:
         self.waiting: dict[tuple[str, str], list[Process]] = {}
         self.events: deque[Event] = deque(maxlen=3000)
         self.count = 0
+        self.done = 0                               # instructions that got the CPU
         self.lost = self.deadlocks = self.crashes = self.other = 0
         self.random_order = False
         self.recover = False                        # the OS ends a process to break a deadlock
@@ -257,6 +260,14 @@ class Sandbox:
                     return path[path.index(process):]
             return []
 
+    def starving(self) -> Optional[Process]:
+        """The process that waited longest, if the others did a lot of work in that time."""
+        with self.lock:
+            alive = self.alive()
+            blocked = [p for p in alive if p.state == BLOCKED]
+            first = min(blocked, key=lambda p: p.waits_since, default=None)
+            return first if first and self.done - first.waits_since >= LONG_WAIT * len(alive) else None
+
     def verdict(self) -> tuple[str, str]:
         """What the user should know now, and its kind."""
         with self.lock:
@@ -274,12 +285,19 @@ class Sandbox:
             if wrong:
                 return (f"RACE CONDITION. WORK WAS LOST: {', '.join(wrong)}. "
                         "A process changed a file while another one was still using the old text."), BAD
-            counts = [f"{n} {text}" for n, text in ((self.lost, "times work was overwritten"),
-                                                    (self.crashes, "crashed"), (self.other, "other problems")) if n]
+            counts = [f"{n} {one if n == 1 else more}" for n, one, more in (
+                (self.lost, "time work was overwritten", "times work was overwritten"),
+                (self.crashes, "crashed", "crashed"), (self.other, "mistake", "mistakes")) if n]
             if counts:
-                return "Problems so far: " + ", ".join(counts) + ".", BAD
+                return "Problems so far: " + ", ".join(counts) + ". See the red lines in What happened.", BAD
+            hungry = self.starving()
+            if hungry:
+                return (f"STARVATION: {hungry.name} still waits for {hungry.waits_for.split()[1]}, while the others did "
+                        f"{self.done - hungry.waits_since} instructions. They go on, but it gets no turn."), BAD
             if not self.processes:
                 return "Create some processes, then press Run. Try to break it.", INFO
+            if not self.done:
+                return "Ready. Press Run, or One step to go slowly.", INFO
             if self.deadlocks:
                 return (f"DEADLOCK SOLVED: the OS ended {self.ended_by_os or 'a process'}, so the others could "
                         f"continue. Its work was not done. This happened {self.deadlocks} time"
@@ -458,7 +476,7 @@ class Sandbox:
             self.semaphores.clear()
             self.waiting.clear()
             self.events.clear()
-            self.lost = self.deadlocks = self.crashes = self.other = 0
+            self.done = self.lost = self.deadlocks = self.crashes = self.other = 0
             self.ended_by_os = ""
             self._came.clear()
             self._next_pid = 1
@@ -494,6 +512,7 @@ class Sandbox:
                 if chosen is not None:
                     self._queue.remove(chosen)
                     self._cpu = chosen
+                    self.done += 1
                     chosen.state = RUNNING
                     self.changed.notify_all()
                     self.changed.wait_for(lambda: self._cpu is not chosen, 5)
@@ -574,7 +593,7 @@ class Sandbox:
 
     def _block(self, process: Process, word: str, name: str) -> None:
         """Sleep until another process hands over what this one waits for."""
-        process.state, process.waits_for = BLOCKED, f"{word} {name}"
+        process.state, process.waits_for, process.waits_since = BLOCKED, f"{word} {name}", self.done
         self.waiting.setdefault((word, name), []).append(process)
         circle = self.cycle() if word == "lock" else []
         if circle:

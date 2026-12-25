@@ -23,13 +23,29 @@ Nothing is scripted. Every process is a real thread. The CPU goes to one process
 | `wait s` / `signal s` | Semaphore |
 | `work` | Be busy for one turn |
 
+## Ready-made examples
+
+In the window, pick one under **Show me**. It fills in the processes and explains them, and waits until you press **Run**. **The fix** loads the version that works. They are in `examples.py`.
+
+| Example | Problem | Fix |
+|---|---|---|
+| Race condition | Two deposits, and one is lost | A lock around read, add and write |
+| One process ignores the lock | A deposit is lost although the other process uses a lock | Both ask for the lock |
+| Deadlock | Two transfers lock the same two files in the opposite order | None on purpose. Kill one, or turn on **End deadlocks** |
+| Forgotten unlock | A process waits for a lock that it has itself | Unlock after every round |
+| Starvation | Two readers go on forever, and the writer never gets a turn | One fair line for the same lock |
+| Producer and consumer | The consumer takes from an empty queue | Two semaphores: `items` and `free` |
+| Readers and writers | The text changes while somebody reads it | Reader and writer use the same lock |
+
+The sandbox reports starvation when a process has waited very long while the others kept working.
+
 ## Ways to break it
 
 | Try this | What happens |
 |---|---|
 | Two processes: `read a.txt`, `add 5`, `write a.txt` | Race condition: the file says 5, not 10 |
 | The same, but only one of them uses `lock` | Still lost: a lock only works if every process uses it |
-| One locks `a.txt` then `b.txt`, the other `b.txt` then `a.txt` | Deadlock. Kill one, or turn on **OS breaks deadlocks** |
+| One locks `a.txt` then `b.txt`, the other `b.txt` then `a.txt` | Deadlock. Kill one, or turn on **End deadlocks** |
 | **Stop** a process while it has a lock | Everybody else waits, until you continue or kill it |
 | **Kill** a process between `read` and `write` | Its work is gone, and the OS takes back its locks |
 | Never `unlock`, or `unlock` something that is not yours | The OS reports it, or the process crashes |
@@ -52,7 +68,7 @@ The commands use the same sandbox as the app.
 | `ps`, `kill` | `kill 2` |
 | `semaphore` | `semaphore items 0` |
 
-Code: `sandbox.py` (engine), `../sync.py` (commands), `../sync_panel.py` (screen).
+Code: `sandbox.py` (engine), `examples.py` (examples), `../sync.py` (commands), `../sync_panel.py` (screen).
 
 ## Standalone
 

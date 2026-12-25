@@ -511,6 +511,21 @@ class RealSchedulerTests(unittest.TestCase):
             self.assertLess(time.monotonic(), end, self.log())
             time.sleep(0.02)
 
+    def test_examples_on_the_real_scheduler(self):
+        from process_sync.examples import EXAMPLES, load
+        for example in EXAMPLES:
+            for setup, kind in ((example.problem, "bad"), (example.fixed, "good")):
+                if setup is None:
+                    continue
+                box = Sandbox(cpu=sync_ai.sandbox_cpu())
+                self.addCleanup(box.close)
+                load(box, setup)
+                for _ in range(60):
+                    if not box.step(patience=2):
+                        break
+                self.assertEqual(box.verdict()[1], kind, f"{example.name}: {box.verdict()[0]}")
+                box.close()
+
     def sandbox(self, *programs, repeat=1, **settings):
         """Processes that a user makes, with the given settings, run until nobody can go on."""
         box = Sandbox(cpu=sync_ai.sandbox_cpu())
