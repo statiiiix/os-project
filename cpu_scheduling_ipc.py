@@ -176,6 +176,7 @@ def simulate(workload, algorithmName, timeQuantum=2, agingInterval=5, switchCost
             running = None
     count = len(processes)
     return {"method": policy.describe(), "processes": processes, "switches": switches, "cpuBusy": sum(p.cpuUsed for p in processes) / (now - start),
+            "throughput": count / (now - start),
             "averageWait": sum(p.waitingTime() for p in processes) / count, "averageTurnaround": sum(p.turnaroundTime() for p in processes) / count,
             "averageResponse": sum(p.responseTime() for p in processes) / count}
 
@@ -184,7 +185,8 @@ def arrivalOrder(process):
 
 def compareAll(workload=SAMPLE_WORKLOAD, timeQuantum=2, switchCost=0.0):
     results = sorted((simulate(workload, name, timeQuantum, 5, switchCost) for name in METHODS), key=rankKey)
-    return "\n".join(f"{rank}. {r['method']}: wait {r['averageWait']:.2f}, response {r['averageResponse']:.2f}, {r['switches']} switches"
+    return "\n".join(f"{rank}. {r['method']}: wait {r['averageWait']:.2f}, turnaround {r['averageTurnaround']:.2f}, response {r['averageResponse']:.2f}, "
+                     f"{r['switches']} switches, throughput {r['throughput']:.2f} per tick"
                      for rank, r in enumerate(results, start=1))
 
 def rankKey(result):
