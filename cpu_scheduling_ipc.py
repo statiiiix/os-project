@@ -625,6 +625,8 @@ kernel = LiveCpuScheduler("AUTO", 2, 5, 2, 0.02, 64, 40, kernelIpc, teamIo, kern
 
 wakeProcess, killProcess, logEvent, getSchedulerStatus = kernel.wakeProcess, kernel.killProcess, kernel.logEvent, kernel.getStatus
 addAdmissionHook, addTerminationListener = kernel.admissionHooks.append, kernel.terminationListeners.append
+stopAllListeners = []   # called with the user whose apps were all stopped, or None for everyone's
+addStopAllListener = stopAllListeners.append
 
 def resourceName(process):
     return f"process:{id(kernel)}-{process.processId}"
@@ -686,6 +688,8 @@ def sysStopAll(session_id):
         targets = [pid for pid, p in kernel.processTable.items() if p.state != TERMINATED and (role == "admin" or p.ownerId == username)]
         for processId in targets:
             kernel.killProcess(processId, "stopped by " + username)
+    for listener in list(stopAllListeners):
+        listener(None if role == "admin" else username)
     return f"Stopped {len(targets)} app(s)."
 
 def sysMethod(session_id, method: str, timeQuantum: int = 2):

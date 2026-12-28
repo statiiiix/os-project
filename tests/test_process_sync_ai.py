@@ -360,6 +360,21 @@ class AITests(Base):
         self.ai.check()
         self.assertIn("had 12 apps stopped", self.security.flags[0][1])
 
+    def test_stop_all_forgives_only_that_user_and_only_the_apps(self):
+        self.security.happens("LOGIN_FAILED", "bob", 6)
+        for name in ("ann", "bob"):
+            [self.kernel.run("cpu:1000", owner=name) for _ in range(40)]
+        self.ai.check()
+        self.ai.stopped_all("bob")
+        self.ai.check()
+        report = {user["user"]: user for user in self.ai.report}
+        self.assertEqual((report["bob"]["apps_started"], report["ann"]["apps_started"]), (0, 40))
+        self.assertIn("6 failed sign-ins", report["bob"]["result"])
+        self.assertTrue(report["bob"]["flagged"] and report["ann"]["flagged"])
+        self.ai.stopped_all(None)                 # an admin stops the apps of everyone
+        self.ai.check()
+        self.assertFalse({user["user"]: user for user in self.ai.report}["ann"]["flagged"])
+
     def test_an_app_that_ends_during_a_check_is_not_counted_twice(self):
         app = SimpleNamespace(processId=1, ownerId="bob", sessionId="s", state="finished")
         self.kernel.getSchedulerStatus = lambda: {"appsPerUser": {"bob": 1}}
@@ -638,6 +653,24 @@ class RealSchedulerTests(unittest.TestCase):
         self.os.waitUntilAllFinished(5)
         sync_ai.monitor.check()
         self.assertFalse(sync_ai.monitor.report[0]["flagged"], sync_ai.monitor.report)
+
+    def test_after_stop_all_the_next_apps_are_left_alone(self):
+        self.console.invoke("breakit", {"attack": "Launch 100 apps"})
+        sync_ai.monitor.check()
+        self.assertTrue(sync_ai.monitor.report[0]["flagged"], sync_ai.monitor.report)
+        self.console.invoke("killall", {})
+        self.assertTrue(self.os.waitUntilAllFinished(5))
+        for _ in range(10):                   # as many as "Fight over one file"
+            REAL_KERNEL.startApp(self.console.session_id, "Runaway app")
+        sync_ai.monitor.check()
+        self.assertEqual(self.os.liveCount, 10)
+        self.assertFalse(sync_ai.monitor.report[0]["flagged"], sync_ai.monitor.report)
+        self.console.invoke("killall", {})
+        self.assertTrue(self.os.waitUntilAllFinished(5))
+        self.console.invoke("breakit", {"attack": "Launch 100 apps"})     # a new attack is still noticed
+        sync_ai.monitor.check()
+        self.assertTrue(sync_ai.monitor.report[0]["flagged"], sync_ai.monitor.report)
+        self.assertLessEqual(self.os.liveCount, sync_ai.KEEP_APPS)
 
 
 if __name__ == "__main__":

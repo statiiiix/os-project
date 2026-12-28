@@ -515,6 +515,10 @@ class AIMonitor:
         self.events.append((time.monotonic(), "killed" if killed else "ended", str(process.ownerId),
                             getattr(process, "sessionId", None)))
 
+    def stopped_all(self, name):
+        """Someone pressed "Stop all my apps" (None: an admin, for everyone). Their apps get a clean start."""
+        self.events.append((time.monotonic(), "stopped_all", name, None))
+
     # ---- the AI thread
     def _user(self, name):
         if name not in self.users:
@@ -536,9 +540,12 @@ class AIMonitor:
 
     def check(self):
         now = time.monotonic()
-        ended = {}
+        ended, forgiven = {}, set()
         while self.events:
             when, kind, name, session_id = self.events.popleft()
+            if kind == "stopped_all":
+                forgiven.add(name)
+                continue
             user = self._user(name)
             user.session_id = session_id or user.session_id
             if kind == "denied":
@@ -567,6 +574,11 @@ class AIMonitor:
             used = max(0.0, ticks.get(name, 0.0) - user.ticks)
             user.ticks = ticks.get(name, 0.0)
             user.shares.append(min(1.0, used / possible) if possible else 0.0)
+            # After the count above, which still includes the apps that were just stopped. Otherwise they
+            # count for a minute, and the next apps are stopped too. Failed sign-ins and refusals stay.
+            if name in forgiven or None in forgiven:      # None: everyone
+                user.starts.clear()
+                user.stops.clear()
 
         report = []
         for name, user in list(self.users.items()):
@@ -695,6 +707,10 @@ def _app_ended(process):
     sandbox_apps.ended(process)
 
 
+def _stopped_all(name):
+    monitor.stopped_all(name)
+
+
 def _stop():
     _stopping.set()
     locks.alarm.set()
@@ -773,6 +789,8 @@ def _connect():
     for kind, handler in (("lock", locks.lock), ("unlock", locks.unlock), ("sandbox", sandbox_apps.turn)):
         kernel.registerStepHandler(kind, handler)
     kernel.addTerminationListener(_app_ended)
+    if hasattr(kernel, "addStopAllListener"):
+        kernel.addStopAllListener(_stopped_all)
 
 
 def register(console):
