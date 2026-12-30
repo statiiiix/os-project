@@ -6,11 +6,6 @@ try:
     import security
 except ImportError:
     security = None
-try:
-    from sklearn.ensemble import RandomForestRegressor
-except ImportError:
-    RandomForestRegressor = None
-
 class SchedulerError(Exception):
     pass
 
@@ -230,7 +225,9 @@ class SchedulingAdvisor:
             self.thread = threading.Thread(target=self.train, name="ai-training", daemon=True)
             self.thread.start()
     def train(self):
-        if RandomForestRegressor is None:
+        try:
+            from sklearn.ensemble import RandomForestRegressor
+        except ImportError:
             self.status = "scikit-learn isn't installed, so the OS compares quick simulations instead."
             return
         generator, rows, tables = random.Random(7), [], []
@@ -689,7 +686,10 @@ def sysStopAll(session_id):
         for processId in targets:
             kernel.killProcess(processId, "stopped by " + username)
     for listener in list(stopAllListeners):
-        listener(None if role == "admin" else username)
+        try:
+            listener(None if role == "admin" else username)
+        except Exception as error:
+            kernel.logEvent(f"A Stop all listener failed: {error}", "warning")
     return f"Stopped {len(targets)} app(s)."
 
 def sysMethod(session_id, method: str, timeQuantum: int = 2):
